@@ -231,7 +231,6 @@ func TestSnapshotGC_SnapshottedVolumeReclaimsUnpinnedChunks(t *testing.T) {
 	assert.Equal(t, last, readBlocks(t, vb, 0, 4))
 }
 
-
 // With reclaim off, a snapshot turns GC off for the process, as before.
 func TestSnapshotGC_ReclaimOffLatchesAsBefore(t *testing.T) {
 	mv := newMapVolume(t, volumeSize, nil)
@@ -352,8 +351,10 @@ func TestSnapshotGC_FailsClosed(t *testing.T) {
 		clear func(t *testing.T, mv *mapVolume)
 	}{
 		"malformed config of another snapshot": {
-			set:   func(t *testing.T, mv *mapVolume, _ *VB) { writeRaw(t, mv, "snap-bad", "config.json", []byte("{")) },
-			clear: func(t *testing.T, mv *mapVolume) { require.NoError(t, os.RemoveAll(filepath.Join(mv.root, "snap-bad"))) },
+			set: func(t *testing.T, mv *mapVolume, _ *VB) { writeRaw(t, mv, "snap-bad", "config.json", []byte("{")) },
+			clear: func(t *testing.T, mv *mapVolume) {
+				require.NoError(t, os.RemoveAll(filepath.Join(mv.root, "snap-bad")))
+			},
 		},
 		"abandoned snapshot of this volume": {
 			set: func(t *testing.T, mv *mapVolume, _ *VB) {
@@ -361,7 +362,9 @@ func TestSnapshotGC_FailsClosed(t *testing.T) {
 				require.NoError(t, err)
 				writeRaw(t, mv, "snap-gone", "snapshots.marker", intent)
 			},
-			clear: func(t *testing.T, mv *mapVolume) { require.NoError(t, os.RemoveAll(filepath.Join(mv.root, "snap-gone"))) },
+			clear: func(t *testing.T, mv *mapVolume) {
+				require.NoError(t, os.RemoveAll(filepath.Join(mv.root, "snap-gone")))
+			},
 		},
 		"previous-release writer in progress": {
 			set: func(t *testing.T, mv *mapVolume, _ *VB) { writeRaw(t, mv, mv.name, "snapshots.marker", oldMarker) },
@@ -375,7 +378,9 @@ func TestSnapshotGC_FailsClosed(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, os.RemoveAll(filepath.Join(mv.root, "snap-torn", "checkpoints")))
 			},
-			clear: func(t *testing.T, mv *mapVolume) { require.NoError(t, os.RemoveAll(filepath.Join(mv.root, "snap-torn"))) },
+			clear: func(t *testing.T, mv *mapVolume) {
+				require.NoError(t, os.RemoveAll(filepath.Join(mv.root, "snap-torn")))
+			},
 		},
 	}
 	for name, c := range cases {
