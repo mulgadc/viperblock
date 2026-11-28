@@ -76,6 +76,7 @@ Plugin parameters:
 | `cache_size` | LRU cache as percentage of system memory |
 | `shardwal` | Enable sharded WAL (`true`/`false`) |
 | `gc_enabled` | Enable chunk garbage collection (`true`/`false`, default `true`) |
+| `gc_snapshot_reclaim` | Reclaim chunks on a volume that has snapshots, keeping every chunk its snapshots name (`true`/`false`, default `false`; off, any snapshot turns GC off for the volume) |
 
 ## Capabilities
 

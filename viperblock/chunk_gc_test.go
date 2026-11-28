@@ -1014,11 +1014,9 @@ func TestChunkGC_CrossProcessSnapshotLatchesSweeperOff(t *testing.T) {
 	_, err := snapper.CreateSnapshot(snapshotID)
 	require.NoError(t, err)
 
-	// The cached ancestry answer is now stale and still says "safe" -- it was
-	// computed before the snapshot existed and is never recomputed. Asserted
-	// explicitly so it is clear the marker check below is the only thing
-	// standing between this sweep and deleting the snapshot's chunks.
-	require.True(t, server.ensureGCSnapshotSafe(ctx), "precondition: the cached ancestry answer must still be the pre-snapshot one")
+	// The serving engine's cached view predates the snapshot; only the marker
+	// tells it a snapshot now exists.
+	require.False(t, server.gcLatchedOff.Load(), "precondition: the serving engine has not yet seen the snapshot")
 
 	// The serving engine keeps writing, superseding every chunk the snapshot
 	// froze, then sweeps on that stale answer.

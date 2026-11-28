@@ -129,26 +129,35 @@ func (vb *VB) drainForSnapshot() error {
 // under {snapshotID}/. No data is copied -- the snapshot references the
 // source volume's existing chunk files.
 func (vb *VB) CreateSnapshot(snapshotID string) (*SnapshotState, error) {
-	// Latch chunk GC off permanently the moment a snapshot is created,
-	// regardless of outcome below. This closes a race ensureGCSnapshotSafe
-	// can't: a snapshot created while a sweep is already in flight would
-	// otherwise stay invisible to that sweep's cached result.
-	if vb.GCEnabled && vb.gcLatchedOff.CompareAndSwap(false, true) {
-		vb.logger().Warn("chunk GC: disabled permanently, CreateSnapshot called on this volume", "volume", vb.VolumeName, "snapshotID", snapshotID)
+	vb.snapshotMu.Lock()
+	defer vb.snapshotMu.Unlock()
+
+	// A retry of a snapshot already committed returns it: freezing the map
+	// again would replace a snapshot a sweep may already have pinned.
+	if snap, err := vb.readSnapshotState(snapshotID); err == nil {
+		if snap.SourceVolumeName == vb.VolumeName {
+			return snap, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("probe snapshot %s: %w", snapshotID, err)
 	}
 
-	// The latch above only reaches a sweeper inside this process, and the
-	// engine that sweeps an attached volume (the NBD plugin) is a different
-	// one from the engine that snapshots it (the daemon). Publish the marker
-	// so that sweeper sees this snapshot, and publish it BEFORE the map is
-	// read below, which is what makes the sweeper's post-checkpoint read of it
-	// sound (see writeSnapshotMarker).
-	//
-	// Fail the snapshot if the marker doesn't land: a snapshot no sweeper can
-	// observe is one whose chunks may be reclaimed underneath it. A retryable
-	// error here is cheaper than a corrupt snapshot.
+	// A sweep in this process rebuilds its view of the snapshots.
+	vb.gcPinsStale.Store(true)
+
+	// Publish the intent record and the marker BEFORE the map is read below,
+	// so a sweep in any process sees this snapshot (see writeSnapshotMarker).
+	// A snapshot no sweep can observe may lose its chunks, so fail without it.
 	if err := vb.writeSnapshotMarker(context.Background(), snapshotID); err != nil {
 		return nil, err
+	}
+
+	// A VB that does not own the WAL froze the map it loaded before the
+	// marker; load it again, so the frozen map is newer than the marker.
+	if !vb.ownsWAL() {
+		if err := vb.LoadLiveCheckpoint(); err != nil {
+			return nil, fmt.Errorf("reload live checkpoint: %w", err)
+		}
 	}
 
 	vb.logger().Info("CreateSnapshot: flushing data", "snapshotID", snapshotID, "volume", vb.VolumeName)
@@ -368,10 +377,30 @@ func (vb *VB) LoadSnapshotBlockMap(snapshotID string) (*BlocksToObject, Snapshot
 		return nil, ident, fmt.Errorf("failed to read snapshot checkpoint %s: %w", snapshotID, err)
 	}
 
+	baseMap, layers, qualified, err := vb.parseSnapshotCheckpoint(&snap, checkpoint)
+	if err != nil {
+		return nil, ident, fmt.Errorf("snapshot %s: %w", snapshotID, err)
+	}
+	ident.qualified = qualified
+	ident.InheritedLayers = layers
+
+	vb.logger().Debug("LoadSnapshotBlockMap: loaded",
+		"snapshotID", snapshotID,
+		"sourceVolume", snap.SourceVolumeName,
+		"blocks", baseMap.lookup.len(),
+		"inheritedLayers", len(ident.InheritedLayers))
+
+	return baseMap, ident, nil
+}
+
+// parseSnapshotCheckpoint decodes a snapshot checkpoint: its own block map,
+// its inherited layers (a flat snapshot) and whether its records are
+// qualified. snap is the snapshot's config, which bounds the own section.
+func (vb *VB) parseSnapshotCheckpoint(snap *SnapshotState, checkpoint []byte) (baseMap *BlocksToObject, layers []InheritedLayer, qualified bool, err error) {
 	// 3. Validate header
 	headerSize := vb.BlockToObjectWALHeaderSize()
 	if len(checkpoint) < headerSize {
-		return nil, ident, fmt.Errorf("snapshot checkpoint too small: %d bytes", len(checkpoint))
+		return nil, nil, false, fmt.Errorf("snapshot checkpoint too small: %d bytes", len(checkpoint))
 	}
 
 	headers := checkpoint[:headerSize]
@@ -381,15 +410,15 @@ func (vb *VB) LoadSnapshotBlockMap(snapshotID string) (*BlocksToObject, Snapshot
 	switch {
 	case bytes.Equal(headers[:4], qualifiedSnapshotMagic[:]):
 		if version != qualifiedSnapshotVersion {
-			return nil, ident, fmt.Errorf("qualified snapshot checkpoint version %d is unsupported", version)
+			return nil, nil, false, fmt.Errorf("qualified snapshot checkpoint version %d is unsupported", version)
 		}
-		ident.qualified = true
+		qualified = true
 		sectionVersion = qualifiedSnapshotVersion
 		recordSize = qualifiedSnapshotBlockSize
 	case !bytes.Equal(headers[:4], vb.BlockToObjectWAL.WALMagic[:]):
-		return nil, ident, fmt.Errorf("snapshot checkpoint magic mismatch")
+		return nil, nil, false, fmt.Errorf("snapshot checkpoint magic mismatch")
 	case version != vb.Version:
-		return nil, ident, fmt.Errorf("snapshot checkpoint version mismatch")
+		return nil, nil, false, fmt.Errorf("snapshot checkpoint version mismatch")
 	}
 
 	// 4. Validate own-blocks section size. For flat snapshots BlockCount is exact;
@@ -398,26 +427,26 @@ func (vb *VB) LoadSnapshotBlockMap(snapshotID string) (*BlocksToObject, Snapshot
 	ownBlocksSize := dataSize
 	if snap.HasFlatSection {
 		if snap.BlockCount > safecast.IntToUint64(math.MaxInt/recordSize) {
-			return nil, ident, fmt.Errorf("snapshot BlockCount %d overflows addressable size", snap.BlockCount)
+			return nil, nil, false, fmt.Errorf("snapshot BlockCount %d overflows addressable size", snap.BlockCount)
 		}
 		ownBlocksSize = safecast.Uint64ToInt(snap.BlockCount) * recordSize
 	}
 	if ownBlocksSize > dataSize {
-		return nil, ident, fmt.Errorf("snapshot checkpoint own-blocks section truncated")
+		return nil, nil, false, fmt.Errorf("snapshot checkpoint own-blocks section truncated")
 	}
 	if ownBlocksSize%recordSize != 0 {
-		return nil, ident, fmt.Errorf("snapshot checkpoint has %d trailing bytes (own-blocks section %d bytes is not a multiple of %d-byte entries)", ownBlocksSize%recordSize, ownBlocksSize, recordSize)
+		return nil, nil, false, fmt.Errorf("snapshot checkpoint has %d trailing bytes (own-blocks section %d bytes is not a multiple of %d-byte entries)", ownBlocksSize%recordSize, ownBlocksSize, recordSize)
 	}
 
 	// 5. Deserialize own block lookup entries
-	baseMap := &BlocksToObject{}
+	baseMap = &BlocksToObject{}
 
 	offset := headerSize
 	end := headerSize + ownBlocksSize
 	for offset+recordSize <= end {
 		block, err := decodeBlockRecord(checkpoint[offset:offset+recordSize], recordSize)
 		if err != nil {
-			return nil, ident, fmt.Errorf("failed to read snapshot block entry at offset %d: %w", offset, err)
+			return nil, nil, false, fmt.Errorf("failed to read snapshot block entry at offset %d: %w", offset, err)
 		}
 		baseMap.lookup.set(block)
 		offset += recordSize
@@ -425,25 +454,18 @@ func (vb *VB) LoadSnapshotBlockMap(snapshotID string) (*BlocksToObject, Snapshot
 
 	// 6. Validate block count against metadata
 	if snap.BlockCount > 0 && safecast.IntToUint64(baseMap.lookup.len()) != snap.BlockCount {
-		return nil, ident, fmt.Errorf("snapshot block count mismatch: metadata says %d, checkpoint has %d", snap.BlockCount, baseMap.lookup.len())
+		return nil, nil, false, fmt.Errorf("snapshot block count mismatch: metadata says %d, checkpoint has %d", snap.BlockCount, baseMap.lookup.len())
 	}
 
 	// 7. Parse the flat inherited-blocks section if present
 	if snap.HasFlatSection {
-		layers, err := parseFlatSection(checkpoint[end:], sectionVersion, recordSize)
+		layers, err = parseFlatSection(checkpoint[end:], sectionVersion, recordSize)
 		if err != nil {
-			return nil, ident, fmt.Errorf("snapshot %s flat section: %w", snapshotID, err)
+			return nil, nil, false, fmt.Errorf("flat section: %w", err)
 		}
-		ident.InheritedLayers = layers
 	}
 
-	vb.logger().Debug("LoadSnapshotBlockMap: loaded",
-		"snapshotID", snapshotID,
-		"sourceVolume", snap.SourceVolumeName,
-		"blocks", baseMap.lookup.len(),
-		"inheritedLayers", len(ident.InheritedLayers))
-
-	return baseMap, ident, nil
+	return baseMap, layers, qualified, nil
 }
 
 // CopySnapshotMeta duplicates the snapshot at srcSnapshotID under
@@ -470,12 +492,9 @@ func (vb *VB) CopySnapshotMeta(srcSnapshotID, dstSnapshotID string) (*SnapshotSt
 		return nil, fmt.Errorf("copy snapshot: destination %q must differ from the source", dstSnapshotID)
 	}
 
-	// Latch chunk GC off for the same reason CreateSnapshot does: the copy is
-	// a new snapshot pinning this volume's chunks, and a sweep already in
-	// flight cannot see it via its cached ancestry answer.
-	if vb.GCEnabled && vb.gcLatchedOff.CompareAndSwap(false, true) {
-		vb.logger().Warn("chunk GC: disabled permanently, CopySnapshotMeta called on this volume", "volume", vb.VolumeName, "snapshotID", dstSnapshotID)
-	}
+	// The copy is a new snapshot of this volume: a sweep in this process
+	// rebuilds its view of the snapshots.
+	vb.gcPinsStale.Store(true)
 
 	// Refuse to clobber a committed destination. config.json is the commit
 	// point (it is written last, below), so a lone checkpoint is a torn prior
@@ -499,6 +518,12 @@ func (vb *VB) CopySnapshotMeta(srcSnapshotID, dstSnapshotID string) (*SnapshotSt
 	}
 
 	if err := vb.checkSnapshotOwnership(srcSnapshotID, src); err != nil {
+		return nil, err
+	}
+
+	// Publish the copy before it exists, as CreateSnapshot does, so a sweep
+	// that no longer sees the source still sees the copy in progress.
+	if err := vb.writeSnapshotMarker(context.Background(), dstSnapshotID); err != nil {
 		return nil, err
 	}
 
@@ -558,7 +583,8 @@ func (vb *VB) CopySnapshotMeta(srcSnapshotID, dstSnapshotID string) (*SnapshotSt
 
 	// Checkpoint first, config last — same order as CreateSnapshot. A failure
 	// between the two leaves an orphan checkpoint that no reader accepts as a
-	// snapshot (scanForOwnSnapshots skips a prefix with no config.json).
+	// snapshot (a sweep skips a prefix with no config.json unless its intent record
+	// names this volume).
 	emptyHeaders := []byte{}
 	if err := vb.Backend.WriteTo(dstSnapshotID, types.FileTypeBlockCheckpoint, 0, &emptyHeaders, &checkpoint); err != nil {
 		return nil, fmt.Errorf("copy snapshot: write destination checkpoint %s: %w", dstSnapshotID, err)

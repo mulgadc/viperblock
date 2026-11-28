@@ -161,6 +161,13 @@ var encryption_key_file string
 // without the key reclaims superseded chunks; gc_enabled=false turns it off.
 var gc_enabled = true
 
+// gc_snapshot_reclaim mirrors viperblock.VB.GCSnapshotReclaim: off, any
+// snapshot of the volume turns GC off; on, GC keeps only snapshot chunks.
+var gc_snapshot_reclaim = false
+
+// gcSnapshotReclaimAtStart is the setting before any Config call runs.
+var gcSnapshotReclaimAtStart = gc_snapshot_reclaim
+
 var disk []byte
 
 // loadedMasterKey is populated once in ConfigComplete from
@@ -270,6 +277,10 @@ func (p *ViperBlockPlugin) Config(key string, value string) error {
 	} else if key == "gc_enabled" {
 		gc_enabled = value == "true" || value == "1"
 		return nil
+	} else if key == "gc_snapshot_reclaim" {
+		var err error
+		gc_snapshot_reclaim, err = strconv.ParseBool(value)
+		return err
 	} else if key == "encryption_key_file" {
 		encryption_key_file = value
 		return nil
@@ -428,7 +439,8 @@ func (p *ViperBlockPlugin) open(readonly bool,
 		EncryptionEnabled: loadedMasterKey != nil,
 		// Set here, not post-construction like UseShardedWAL below: New
 		// copies GCEnabled once at construction time.
-		GCEnabled: gc_enabled,
+		GCEnabled:         gc_enabled,
+		GCSnapshotReclaim: gc_snapshot_reclaim,
 	}
 
 	// Credentials on cfg are deliberately not logged.
