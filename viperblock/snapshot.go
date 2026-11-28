@@ -151,11 +151,17 @@ func (vb *VB) CreateSnapshot(snapshotID string) (*SnapshotState, error) {
 	if err := vb.writeSnapshotMarker(context.Background(), snapshotID); err != nil {
 		return nil, err
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			vb.withdrawSnapshotIntent(snapshotID)
+		}
+	}()
 
 	// A VB that does not own the WAL froze the map it loaded before the
 	// marker; load it again, so the frozen map is newer than the marker.
 	if !vb.ownsWAL() {
-		if err := vb.LoadLiveCheckpoint(); err != nil {
+		if err := vb.loadLiveCheckpointCtx(context.Background()); err != nil {
 			return nil, fmt.Errorf("reload live checkpoint: %w", err)
 		}
 	}
@@ -268,6 +274,7 @@ func (vb *VB) CreateSnapshot(snapshotID string) (*SnapshotState, error) {
 		return nil, fmt.Errorf("failed to write snapshot config: %w", err)
 	}
 
+	committed = true
 	vb.logger().Info("CreateSnapshot: complete", "snapshotID", snapshotID, "sourceVolume", vb.VolumeName)
 	return snap, nil
 }
@@ -521,18 +528,24 @@ func (vb *VB) CopySnapshotMeta(srcSnapshotID, dstSnapshotID string) (*SnapshotSt
 		return nil, err
 	}
 
-	// Publish the copy before it exists, as CreateSnapshot does, so a sweep
-	// that no longer sees the source still sees the copy in progress.
-	if err := vb.writeSnapshotMarker(context.Background(), dstSnapshotID); err != nil {
-		return nil, err
-	}
-
 	// Read the source checkpoint before anything is minted or written, so a
 	// missing or unreadable source fails with no durable side effects.
 	checkpoint, err := vb.Backend.ReadFrom(srcSnapshotID, types.FileTypeBlockCheckpoint, 0, 0, 0)
 	if err != nil {
 		return nil, fmt.Errorf("copy snapshot: read source checkpoint %s: %w", srcSnapshotID, err)
 	}
+
+	// Publish the copy before it exists, as CreateSnapshot does, so a sweep
+	// that no longer sees the source still sees the copy in progress.
+	if err := vb.writeSnapshotMarker(context.Background(), dstSnapshotID); err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			vb.withdrawSnapshotIntent(dstSnapshotID)
+		}
+	}()
 
 	// Everything describing the frozen map (SeqNum, ObjectNum, block sizes,
 	// BlockCount, HasFlatSection) and the source's encryption identity is
@@ -593,6 +606,7 @@ func (vb *VB) CopySnapshotMeta(srcSnapshotID, dstSnapshotID string) (*SnapshotSt
 		return nil, fmt.Errorf("copy snapshot: write destination config %s: %w", dstSnapshotID, err)
 	}
 
+	committed = true
 	vb.logger().Info("CopySnapshotMeta: complete",
 		"srcSnapshotID", srcSnapshotID,
 		"dstSnapshotID", dstSnapshotID,

@@ -404,3 +404,115 @@ func benchWriteDrain(t testing.TB, vb *VB, block uint64, data []byte) {
 	require.NoError(t, vb.Write(block, data))
 	require.NoError(t, vb.DrainToBackendCtx(context.Background()))
 }
+
+// New keeps the reclaim setting, so the plugin's key reaches the engine.
+func TestSnapshotGC_NewKeepsReclaimSetting(t *testing.T) {
+	vb, err := New(&VB{VolumeName: "vol-new", VolumeSize: volumeSize, BaseDir: t.TempDir(), GCSnapshotReclaim: true},
+		FileBackend, file.FileConfig{VolumeName: "vol-new", VolumeSize: volumeSize, BaseDir: t.TempDir()})
+	require.NoError(t, err)
+	assert.True(t, vb.GCSnapshotReclaim)
+}
+
+// A snapshot of a clone names the source volume's chunks through its flat
+// section. After the clone and the snapshot it came from are deleted, and the
+// source volume is reopened, those chunks stay.
+func TestSnapshotGC_DescendantSnapshotAfterReopen(t *testing.T) {
+	mv := newMapVolume(t, volumeSize, nil)
+	vb, _ := mv.create(t, 5)
+	vb.GCSnapshotReclaim = true
+	original := randomBlockData(4)
+	writeDrain(t, vb, 0, original)
+	_, err := mv.snapshotter(t).CreateSnapshot("snap-s1")
+	require.NoError(t, err)
+
+	clone := cloneGCTestVB(t, vb, "snap-s1", "vol-desc-clone", false)
+	_, err = clone.CreateSnapshot("snap-s2")
+	require.NoError(t, err)
+	require.NoError(t, os.RemoveAll(filepath.Join(mv.root, "vol-desc-clone")))
+	require.NoError(t, os.RemoveAll(filepath.Join(mv.root, "snap-s1")))
+	vb.Detach()
+
+	re, _, err := mv.open(t, 6)
+	require.NoError(t, err)
+	re.GCSnapshotReclaim = true
+	garbage := overwriteAndSweep(t, mv, re)
+	assertAllGone(t, re, mv.name, garbage)
+	cloneReads(t, mv, re, "snap-s2", "vol-desc-restore", original)
+}
+
+// failCheckpointWrite fails every snapshot checkpoint write.
+type failCheckpointWrite struct{ *file.Backend }
+
+func (b *failCheckpointWrite) WriteTo(volumeName string, fileType types.FileType, objectId uint64, headers *[]byte, data *[]byte) error {
+	if fileType == types.FileTypeBlockCheckpoint {
+		return errInjected
+	}
+	return b.Backend.WriteTo(volumeName, fileType, objectId, headers, data)
+}
+
+// A snapshot that fails after its intent record withdraws it, so the source
+// volume's sweeps do not wait for a snapshot that will never commit.
+func TestSnapshotGC_FailedSnapshotWithdrawsIntent(t *testing.T) {
+	mv := newMapVolume(t, volumeSize, nil)
+	vb, _ := mv.create(t, 5)
+	vb.GCSnapshotReclaim = true
+	writeDrain(t, vb, 0, randomBlockData(4))
+	snap := mv.snapshotter(t)
+	fb, ok := snap.Backend.(*file.Backend)
+	require.True(t, ok)
+	snap.Backend = &failCheckpointWrite{Backend: fb}
+	_, err := snap.CreateSnapshot("snap-failed")
+	require.Error(t, err)
+
+	garbage := overwriteAndSweep(t, mv, vb)
+	assertAllGone(t, vb, mv.name, garbage)
+}
+
+// loadGate holds the first listing of the map chain until release closes.
+type loadGate struct {
+	*file.Backend
+
+	reached, release chan struct{}
+	once             sync.Once
+}
+
+func (b *loadGate) ListObjectsCtx(ctx context.Context, prefix string) ([]string, error) {
+	b.once.Do(func() {
+		close(b.reached)
+		<-b.release
+	})
+	return b.Backend.ListObjectsCtx(ctx, prefix)
+}
+
+// A live-map load that started before a snapshot's marker cannot install its
+// map while that snapshot reloads and freezes: the snapshot waits for it.
+func TestSnapshotGC_StaleLoadCannotInterleaveWithSnapshot(t *testing.T) {
+	mv := newMapVolume(t, volumeSize, nil)
+	vb, _ := mv.create(t, 5)
+	writeDrain(t, vb, 0, randomBlockData(4))
+	snap := mv.snapshotter(t)
+	fb, ok := snap.Backend.(*file.Backend)
+	require.True(t, ok)
+	gate := &loadGate{Backend: fb, reached: make(chan struct{}), release: make(chan struct{})}
+	snap.Backend = gate
+
+	loaded := make(chan error, 1)
+	go func() { loaded <- snap.LoadLiveCheckpoint() }()
+	<-gate.reached
+	created := make(chan error, 1)
+	go func() {
+		_, err := snap.CreateSnapshot("snap-wait")
+		created <- err
+	}()
+	select {
+	case err := <-created:
+		t.Fatalf("snapshot finished during a live-map load: %v", err)
+	default:
+	}
+	_, err := os.Stat(filepath.Join(mv.root, mv.name, "snapshots.marker"))
+	assert.True(t, os.IsNotExist(err), "the snapshot must not publish its marker during the load")
+
+	close(gate.release)
+	require.NoError(t, <-loaded)
+	require.NoError(t, <-created)
+}

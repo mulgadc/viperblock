@@ -65,6 +65,20 @@ func (vb *VB) writeSnapshotMarker(ctx context.Context, snapshotID string) error 
 	return nil
 }
 
+// withdrawSnapshotIntent replaces a failed snapshot's intent record with one
+// that names no volume, so sweeps of the source volume no longer wait for it.
+// A crash before this leaves the record; deleting the snapshot prefix clears it.
+func (vb *VB) withdrawSnapshotIntent(snapshotID string) {
+	payload, err := json.Marshal(snapshotMarker{SnapshotID: snapshotID, CreatedAt: time.Now()})
+	if err == nil {
+		headers := []byte{}
+		err = vb.Backend.WriteTo(snapshotID, types.FileTypeSnapshotMarker, 0, &headers, &payload)
+	}
+	if err != nil {
+		vb.logger().Warn("snapshot: intent record not withdrawn; GC of this volume waits until the snapshot prefix is deleted", "snapshotID", snapshotID, "err", err)
+	}
+}
+
 // readSnapshotMarker returns the volume's raw snapshot-marker bytes, or nil
 // when no snapshot has ever been taken of it. Absence is a valid baseline
 // that a first snapshot moves; only a genuine read failure is an error.
@@ -167,8 +181,8 @@ func (vb *VB) buildGCPins(ctx context.Context, marker []byte, prev gcPinSet) (gc
 
 // snapshotChunks reads one snapshot prefix. committed is false for a prefix
 // with no config.json, which is ignored unless its intent record names this
-// volume (errSnapshotInProgress). For a committed snapshot of this volume it
-// returns the chunks of its own section, read only when reclaim is on.
+// volume (errSnapshotInProgress). With reclaim on, it returns the chunks of
+// this volume that the snapshot names, in its own section or a flat layer.
 func (vb *VB) snapshotChunks(ctx context.Context, name string) (refs []types.ChunkRef, committed, mine bool, err error) {
 	configData, err := vb.Backend.ReadFromCtx(ctx, name, types.FileTypeConfig, 0, 0, 0)
 	if errors.Is(err, os.ErrNotExist) {
@@ -197,31 +211,43 @@ func (vb *VB) snapshotChunks(ctx context.Context, name string) (refs []types.Chu
 	if err := json.Unmarshal(StateBody(configData), &snap); err != nil {
 		return nil, false, false, fmt.Errorf("parse %s/config.json: %w", name, err)
 	}
-	if snap.SourceVolumeName != vb.VolumeName {
-		return nil, true, false, nil
-	}
-	if !vb.GCSnapshotReclaim {
-		return nil, true, true, nil
+	mine = snap.SourceVolumeName == vb.VolumeName
+	// With reclaim off, an own snapshot latches GC off and its map is not
+	// needed. A snapshot of a clone can name this volume's chunks through its
+	// flat section, so with reclaim on its checkpoint is read too.
+	if !vb.GCSnapshotReclaim || (!mine && !snap.HasFlatSection) {
+		return nil, true, mine, nil
 	}
 
 	checkpoint, err := vb.Backend.ReadFromCtx(ctx, name, types.FileTypeBlockCheckpoint, 0, 0, 0)
 	if err != nil {
 		return nil, false, false, fmt.Errorf("read %s checkpoint: %w", name, err)
 	}
-	own, _, _, err := vb.parseSnapshotCheckpoint(&snap, checkpoint)
+	own, layers, _, err := vb.parseSnapshotCheckpoint(&snap, checkpoint)
 	if err != nil {
 		return nil, false, false, fmt.Errorf("snapshot %s: %w", name, err)
 	}
-	seen := make(map[types.ChunkRef]struct{})
-	own.lookup.scan(func(b BlockLookup) bool {
-		ref := b.chunkRef()
-		if _, ok := seen[ref]; !ok {
-			seen[ref] = struct{}{}
-			refs = append(refs, ref)
+	sources := []*BlocksToObject{}
+	if mine {
+		sources = append(sources, own)
+	}
+	for _, layer := range layers {
+		if layer.SourceVolumeName == vb.VolumeName {
+			sources = append(sources, layer.Blocks)
 		}
-		return true
-	})
-	return refs, true, true, nil
+	}
+	seen := make(map[types.ChunkRef]struct{})
+	for _, m := range sources {
+		m.lookup.scan(func(b BlockLookup) bool {
+			ref := b.chunkRef()
+			if _, ok := seen[ref]; !ok {
+				seen[ref] = struct{}{}
+				refs = append(refs, ref)
+			}
+			return true
+		})
+	}
+	return refs, true, mine, nil
 }
 
 // gcSnapshotMarkerMoved reports whether the volume marker differs from

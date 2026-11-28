@@ -1474,6 +1474,7 @@ func newVB(config *VB, btype string, backendConfig any) (vb *VB, err error) {
 		WALSyncInterval:     config.WALSyncInterval,
 		ChunkUploadInterval: config.ChunkUploadInterval,
 		GCEnabled:           config.GCEnabled,
+		GCSnapshotReclaim:   config.GCSnapshotReclaim,
 		LeaseEpoch:          config.LeaseEpoch,
 		QualifiedChunks:     config.QualifiedChunks,
 		LaunchChunkIDs:      config.LaunchChunkIDs,
@@ -5076,7 +5077,15 @@ func (vb *VB) LoadLiveCheckpoint() error {
 }
 
 // LoadLiveCheckpointCtx is LoadLiveCheckpoint with a caller-supplied context.
+// It waits for a CreateSnapshot in progress, so a map loaded before that
+// snapshot's marker cannot replace the map it is about to freeze.
 func (vb *VB) LoadLiveCheckpointCtx(ctx context.Context) error {
+	vb.snapshotMu.Lock()
+	defer vb.snapshotMu.Unlock()
+	return vb.loadLiveCheckpointCtx(ctx)
+}
+
+func (vb *VB) loadLiveCheckpointCtx(ctx context.Context) error {
 	if vb.IsMapDelta() {
 		return vb.loadMapChainCtx(ctx)
 	}
