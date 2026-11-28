@@ -516,3 +516,27 @@ func TestSnapshotGC_StaleLoadCannotInterleaveWithSnapshot(t *testing.T) {
 	require.NoError(t, <-loaded)
 	require.NoError(t, <-created)
 }
+
+// A snapshot ID deleted and used again over new data is read again, so the
+// new snapshot's chunks are pinned even after the marker names another one.
+func TestSnapshotGC_ReusedSnapshotIDIsReadAgain(t *testing.T) {
+	mv := newMapVolume(t, volumeSize, nil)
+	vb, _ := mv.create(t, 5)
+	vb.GCSnapshotReclaim = true
+	writeDrain(t, vb, 0, randomBlockData(4))
+	_, err := mv.snapshotter(t).CreateSnapshot("snap-reused")
+	require.NoError(t, err)
+	vb.runGCSweep(context.Background())
+
+	require.NoError(t, os.RemoveAll(filepath.Join(mv.root, "snap-reused")))
+	second := randomBlockData(4)
+	writeDrain(t, vb, 0, second)
+	_, err = mv.snapshotter(t).CreateSnapshot("snap-reused")
+	require.NoError(t, err)
+	writeDrain(t, vb, 0, randomBlockData(4))
+	_, err = mv.snapshotter(t).CreateSnapshot("snap-later")
+	require.NoError(t, err)
+
+	overwriteAndSweep(t, mv, vb)
+	cloneReads(t, mv, vb, "snap-reused", "vol-reused-clone", second)
+}
