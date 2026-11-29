@@ -183,8 +183,8 @@ func TestRotationFailsWhenTheNewDirectoryEntrySyncFails(t *testing.T) {
 }
 
 // A failed directory sync on the first open removes a file the open created,
-// and puts back to empty a file that was empty before it. Either way a retry
-// of the same open succeeds.
+// and leaves a file that existed before with only its header. Either way a
+// retry of the same open succeeds.
 func TestOpenWALRetriesAfterADirectorySyncFailure(t *testing.T) {
 	for _, preexisting := range []bool{false, true} {
 		t.Run(map[bool]string{false: "created", true: "preexisting-empty"}[preexisting], func(t *testing.T) {
@@ -208,7 +208,7 @@ func TestOpenWALRetriesAfterADirectorySyncFailure(t *testing.T) {
 			if preexisting {
 				info, err := os.Stat(path)
 				require.NoError(t, err)
-				assert.Zero(t, info.Size(), "a file that was empty before the open must be empty again")
+				assert.Equal(t, int64(vb.WALHeaderSize()), info.Size(), "a file that existed before the open must hold only its header")
 			} else {
 				assert.NoFileExists(t, path, "a file the failed open created must be removed")
 			}
