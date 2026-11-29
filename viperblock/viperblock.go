@@ -2025,6 +2025,17 @@ func (vb *VB) syncWAL() error {
 	return nil
 }
 
+// idleAndClean reports a shard that a flush need not sync: no sync is in flight
+// (one could cover the flush's records), it holds no unsynced append, and no
+// failed rollback is latched.
+func (s *WALShard) idleAndClean() bool {
+	if !s.syncMu.TryLock() {
+		return false
+	}
+	defer s.syncMu.Unlock()
+	return !s.dirty.Load() && s.rollbackErr.Load() == nil
+}
+
 // sync fsyncs this shard if it has unflushed writes, serialised so a caller
 // arriving mid-fsync waits for it instead of reading the cleared dirty flag
 // and reporting its own record durable.
@@ -2074,16 +2085,30 @@ func (vb *VB) syncShardedWAL() error {
 		return nil
 	}
 
+	var kept [NumShards]int
+	n := 0
+	for i, shard := range sw.Shards {
+		if shard.idleAndClean() {
+			continue
+		}
+		kept[n] = i
+		n++
+	}
+
+	// The last kept shard syncs on the caller: a lone dirty shard starts no goroutine.
 	var wg sync.WaitGroup
 	errs := make([]error, NumShards)
-	for i := range NumShards {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			if err := sw.Shards[i].sync(); err != nil {
-				errs[i] = fmt.Errorf("sharded WAL sync, shard %d: %w", i, err)
-			}
-		}(i)
+	syncShard := func(i int) {
+		if err := sw.Shards[i].sync(); err != nil {
+			errs[i] = fmt.Errorf("sharded WAL sync, shard %d: %w", i, err)
+		}
+	}
+	for k, i := range kept[:n] {
+		if k == n-1 {
+			syncShard(i)
+			continue
+		}
+		wg.Go(func() { syncShard(i) })
 	}
 	wg.Wait()
 	for _, err := range errs {
@@ -3181,34 +3206,44 @@ func (vb *VB) flushShards(flushBlocks []Block, appendBlock func(Block) error) er
 	results := make([]shardError, NumShards)
 	var wg sync.WaitGroup
 
+	last := -1
 	for i := range NumShards {
 		if len(shardGroups[i]) == 0 {
 			results[i].flushed = make(map[uint64]uint64)
-			continue
+		} else {
+			last = i
 		}
-		wg.Add(1)
-		go func(shardID int) {
-			defer wg.Done()
-			flushed := make(map[uint64]uint64)
-			successCount := 0
-			for _, block := range shardGroups[shardID] {
-				if err := appendBlock(block); err != nil {
-					vb.logger().Error("ERROR FLUSHING SHARD:", "shard", shardID, "block", block.Block, "error", err)
-					results[shardID].err = err
-					results[shardID].flushed = flushed
-					results[shardID].successCount = successCount
-					return
-				}
-				successCount++
-				flushed[block.Block] = max(flushed[block.Block], block.SeqNum)
-
-				if vb.UseBlockStore && vb.BlockStore != nil {
-					vb.BlockStore.MarkPending(block.Block, block.SeqNum)
-				}
+	}
+	appendGroup := func(shardID int) {
+		flushed := make(map[uint64]uint64)
+		successCount := 0
+		for _, block := range shardGroups[shardID] {
+			if err := appendBlock(block); err != nil {
+				vb.logger().Error("ERROR FLUSHING SHARD:", "shard", shardID, "block", block.Block, "error", err)
+				results[shardID].err = err
+				results[shardID].flushed = flushed
+				results[shardID].successCount = successCount
+				return
 			}
-			results[shardID].flushed = flushed
-			results[shardID].successCount = successCount
-		}(i)
+			successCount++
+			flushed[block.Block] = max(flushed[block.Block], block.SeqNum)
+
+			if vb.UseBlockStore && vb.BlockStore != nil {
+				vb.BlockStore.MarkPending(block.Block, block.SeqNum)
+			}
+		}
+		results[shardID].flushed = flushed
+		results[shardID].successCount = successCount
+	}
+	// The last group appends on the caller: a one-shard flush starts no goroutine.
+	for i := range NumShards {
+		switch {
+		case len(shardGroups[i]) == 0:
+		case i == last:
+			appendGroup(i)
+		default:
+			wg.Go(func() { appendGroup(i) })
+		}
 	}
 	wg.Wait()
 
