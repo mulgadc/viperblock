@@ -5,10 +5,17 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+
+	"github.com/mulgadc/viperblock/types"
 )
 
-// BenchmarkGateFailoverOverhead compares concurrent 4 MiB writes and reads
-// through one live gate with and without a fallback list.
+// benchChunks bounds the fixture: writes cycle over this many chunk keys, so
+// the fake store holds at most this many 4 MiB objects.
+const benchChunks = 32
+
+// BenchmarkGateFailoverOverhead compares concurrent 4 MiB chunk writes and
+// 64 KiB ranged chunk reads through one live gate, with and without a
+// fallback list.
 func BenchmarkGateFailoverOverhead(b *testing.B) {
 	for _, withFallback := range []bool{false, true} {
 		b.Run(fmt.Sprintf("fallback=%t", withFallback), func(b *testing.B) {
@@ -29,17 +36,22 @@ func BenchmarkGateFailoverOverhead(b *testing.B) {
 				b.Fatal(err)
 			}
 			body := make([]byte, 4<<20)
-			var n atomic.Int64
-			b.SetBytes(int64(2 * len(body)))
+			for i := range benchChunks {
+				if err := backend.WriteCtx(context.Background(), types.FileTypeChunk, uint64(i), nil, &body); err != nil {
+					b.Fatal(err)
+				}
+			}
+			var n atomic.Uint64
+			b.SetBytes(int64(len(body)) + 64<<10)
 			b.ResetTimer()
 			b.RunParallel(func(pb *testing.PB) {
 				for pb.Next() {
-					key := fmt.Sprintf("chunks/%d", n.Add(1))
-					if err := backend.WriteKeyCtx(context.Background(), key, body); err != nil {
+					id := n.Add(1) % benchChunks
+					if err := backend.WriteCtx(context.Background(), types.FileTypeChunk, id, nil, &body); err != nil {
 						b.Error(err)
 						return
 					}
-					if _, err := backend.ReadKeyCtx(context.Background(), key); err != nil {
+					if _, err := backend.ReadCtx(context.Background(), types.FileTypeChunk, id, 1<<20, 64<<10); err != nil {
 						b.Error(err)
 						return
 					}
