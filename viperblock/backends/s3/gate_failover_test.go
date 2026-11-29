@@ -49,7 +49,7 @@ const (
 	gateBadGateway
 )
 
-func newFakeGate(t *testing.T, store *objectStore) *fakeGate {
+func newFakeGate(t testing.TB, store *objectStore) *fakeGate {
 	t.Helper()
 	g := &fakeGate{store: store}
 	g.Server = httptest.NewServer(http.HandlerFunc(g.serve))
