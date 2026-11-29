@@ -1057,6 +1057,7 @@ type WAL struct {
 	syncMu sync.Mutex
 
 	rollbackErr  error // guarded by mu
+	off          int64 // lab: next write offset in a preallocated file
 	appendFile   func(*os.File, []byte) (int, error)
 	truncateFile func(*os.File, int64) error
 
@@ -2026,6 +2027,9 @@ func (vb *VB) openWALLocked(wal *WAL, filename string, exclusive bool) error {
 		return errors.New("invalid WAL magic")
 	}
 
+	if chunk && preallocWAL > 0 {
+		flags &^= os.O_APPEND
+	}
 	file, err := os.OpenFile(filename, flags, 0600)
 	if err != nil {
 		if chunk && errors.Is(err, os.ErrExist) {
@@ -2056,8 +2060,35 @@ func (vb *VB) openWALLocked(wal *WAL, filename string, exclusive bool) error {
 		}
 		return fmt.Errorf("write WAL header: %w", err)
 	}
+	if chunk && preallocWAL > 0 {
+		zero := make([]byte, 1<<20)
+		for at := int64(len(header)); at < preallocWAL; at += int64(len(zero)) {
+			if _, err := file.WriteAt(zero, at); err != nil {
+				return fmt.Errorf("prealloc WAL: %w", err)
+			}
+		}
+		if err := file.Sync(); err != nil {
+			return fmt.Errorf("prealloc WAL sync: %w", err)
+		}
+		wal.off = int64(len(header))
+	}
 	wal.DB = append(wal.DB, file)
 	return nil
+}
+
+// preallocWAL is the lab size of a zero-filled chunk WAL file; 0 is off.
+var preallocWAL = func() int64 {
+	n, _ := strconv.ParseInt(os.Getenv("VB_PREALLOC_WAL_MIB"), 10, 64)
+	return n << 20
+}()
+
+func walTailZero(rec []byte) bool {
+	for _, c := range rec[:24] {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (wal *WAL) write(file *os.File, data []byte) (int, error) {
@@ -3129,7 +3160,13 @@ func (vb *VB) writeEncodedWAL(record []byte) error {
 	if err != nil {
 		return fmt.Errorf("stat active WAL: %w", err)
 	}
-	n, err := wal.write(current, record)
+	var n int
+	if preallocWAL > 0 {
+		n, err = current.WriteAt(record, wal.off)
+		wal.off += int64(n)
+	} else {
+		n, err = wal.write(current, record)
+	}
 	if n > 0 {
 		wal.dirty.Store(true)
 	}
@@ -3912,7 +3949,11 @@ func (vb *VB) rotateChunkWAL(force bool) (uint64, bool, error) {
 		if err != nil {
 			return 0, false, fmt.Errorf("validate WAL size: %w", err)
 		}
-		if info.Size() < int64(vb.ObjBlockSize) {
+		size := info.Size()
+		if preallocWAL > 0 {
+			size = wal.off
+		}
+		if size < int64(vb.ObjBlockSize) {
 			return 0, false, nil
 		}
 	}
@@ -3983,10 +4024,13 @@ func (vb *VB) consolidateWALGeneration(ctx context.Context, walNum uint64) error
 		initAAD(&aad, vb.volumeNameHash)
 		for {
 			if _, err := io.ReadFull(pendingWAL2, record); err != nil {
-				if err == io.EOF {
+				if err == io.EOF || (preallocWAL > 0 && err == io.ErrUnexpectedEOF) {
 					break
 				}
 				return fmt.Errorf("error reading encrypted WAL data: %w", err)
+			}
+			if preallocWAL > 0 && walTailZero(record) {
+				break
 			}
 
 			seqNum := binary.BigEndian.Uint64(record[0:8])
@@ -4014,10 +4058,13 @@ func (vb *VB) consolidateWALGeneration(ctx context.Context, walNum uint64) error
 			data := make([]byte, 28+vb.BlockSize)
 			_, err := io.ReadFull(pendingWAL2, data)
 			if err != nil {
-				if err == io.EOF {
+				if err == io.EOF || (preallocWAL > 0 && err == io.ErrUnexpectedEOF) {
 					break
 				}
 				return fmt.Errorf("error reading WAL data: %w", err)
+			}
+			if preallocWAL > 0 && walTailZero(data) {
+				break
 			}
 
 			// Validate checksum
@@ -5167,10 +5214,13 @@ func (vb *VB) readWALRecoveryRecords(f io.Reader, filename string) ([]Block, uin
 		initAAD(&aad, vb.volumeNameHash)
 		for {
 			if _, err := io.ReadFull(f, record); err != nil {
-				if err == io.EOF {
+				if err == io.EOF || (preallocWAL > 0 && err == io.ErrUnexpectedEOF) {
 					break
 				}
 				return nil, 0, fmt.Errorf("readWALFileForRecovery: %s: %w: read record: %w", filename, ErrIntegrity, err)
+			}
+			if preallocWAL > 0 && walTailZero(record) {
+				break
 			}
 
 			seqNum := binary.BigEndian.Uint64(record[0:8])
@@ -5204,9 +5254,12 @@ func (vb *VB) readWALRecoveryRecords(f io.Reader, filename string) ([]Block, uin
 	for {
 		record := make([]byte, recordSize)
 		if _, err := io.ReadFull(f, record); err != nil {
-			if err != io.EOF {
+			if err != io.EOF && (preallocWAL == 0 || err != io.ErrUnexpectedEOF) {
 				return nil, 0, fmt.Errorf("readWALFileForRecovery: %s: %w: read record: %w", filename, ErrIntegrity, err)
 			}
+			break
+		}
+		if preallocWAL > 0 && walTailZero(record) {
 			break
 		}
 
