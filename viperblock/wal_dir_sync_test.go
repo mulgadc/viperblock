@@ -183,9 +183,10 @@ func TestRotationFailsWhenTheNewDirectoryEntrySyncFails(t *testing.T) {
 }
 
 // A failed directory sync on the first open removes a file the open created,
-// and leaves a file that existed before with only its header. Either way a
-// retry of the same open succeeds.
-func TestOpenWALRetriesAfterADirectorySyncFailure(t *testing.T) {
+// so a retry succeeds. A file that existed before is not this attempt's to
+// remove: it keeps its header and a direct retry is refused, as for any WAL
+// file with content; recovery handles it on the next start.
+func TestOpenWALAfterADirectorySyncFailure(t *testing.T) {
 	for _, preexisting := range []bool{false, true} {
 		t.Run(map[bool]string{false: "created", true: "preexisting-empty"}[preexisting], func(t *testing.T) {
 			vb, _ := newEnospcTestVB(t)
@@ -205,17 +206,17 @@ func TestOpenWALRetriesAfterADirectorySyncFailure(t *testing.T) {
 
 			require.ErrorIs(t, vb.OpenWAL(wal, path), syscall.EIO)
 			assert.Empty(t, wal.DB)
-			if preexisting {
-				info, err := os.Stat(path)
-				require.NoError(t, err)
-				assert.Equal(t, int64(vb.WALHeaderSize()), info.Size(), "a file that existed before the open must hold only its header")
-			} else {
-				assert.NoFileExists(t, path, "a file the failed open created must be removed")
-			}
-
 			syncs.mu.Lock()
 			syncs.failDir = nil
 			syncs.mu.Unlock()
+			if preexisting {
+				info, err := os.Stat(path)
+				require.NoError(t, err)
+				assert.Equal(t, int64(vb.WALHeaderSize()), info.Size(), "a file that existed before the open keeps its header")
+				require.ErrorIs(t, vb.OpenWAL(wal, path), ErrWALAlreadyOpen)
+				return
+			}
+			assert.NoFileExists(t, path, "a file the failed open created must be removed")
 			require.NoError(t, vb.OpenWAL(wal, path))
 			t.Cleanup(func() {
 				for _, f := range wal.DB {
