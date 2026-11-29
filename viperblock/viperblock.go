@@ -1059,6 +1059,8 @@ type WAL struct {
 	rollbackErr  error // guarded by mu
 	appendFile   func(*os.File, []byte) (int, error)
 	truncateFile func(*os.File, int64) error
+	syncFile     func(*os.File) error
+	syncDir      func(string) error
 
 	mu sync.RWMutex
 }
@@ -2012,13 +2014,9 @@ func (vb *VB) openWALLocked(wal *WAL, filename string, exclusive bool) error {
 		return fmt.Errorf("create WAL directory: %w", err)
 	}
 	chunk := wal.WALMagic == vb.WAL.WALMagic
-	flags := os.O_CREATE | os.O_APPEND | os.O_RDWR
 	var header []byte
 	switch {
 	case chunk:
-		if exclusive {
-			flags |= os.O_EXCL
-		}
 		header = vb.WALHeader()
 	case wal.WALMagic == vb.BlockToObjectWAL.WALMagic:
 		header = vb.BlockToObjectWALHeader()
@@ -2026,14 +2024,20 @@ func (vb *VB) openWALLocked(wal *WAL, filename string, exclusive bool) error {
 		return errors.New("invalid WAL magic")
 	}
 
-	file, err := os.OpenFile(filename, flags, 0600)
+	// A chunk WAL file that this call creates is removed on failure; only
+	// the first open of a volume may reuse an existing empty file.
+	file, err := os.OpenFile(filename, os.O_CREATE|os.O_EXCL|os.O_APPEND|os.O_RDWR, 0600)
+	created := err == nil
+	if errors.Is(err, os.ErrExist) && (!chunk || !exclusive) {
+		file, err = os.OpenFile(filename, os.O_APPEND|os.O_RDWR, 0600)
+	}
 	if err != nil {
 		if chunk && errors.Is(err, os.ErrExist) {
 			return fmt.Errorf("%w: %s", ErrWALAlreadyOpen, filename)
 		}
 		return fmt.Errorf("open WAL file: %w", err)
 	}
-	if chunk && !exclusive {
+	if chunk && !created {
 		info, err := file.Stat()
 		if err != nil {
 			_ = file.Close()
@@ -2044,20 +2048,73 @@ func (vb *VB) openWALLocked(wal *WAL, filename string, exclusive bool) error {
 			return fmt.Errorf("%w: %s", ErrWALAlreadyOpen, filename)
 		}
 	}
+	fail := func(err error) error {
+		err = errors.Join(err, file.Close())
+		if chunk && created {
+			err = errors.Join(err, os.Remove(filename))
+		}
+		return err
+	}
 	n, err := wal.write(file, header)
 	if err != nil || n != len(header) {
 		if err == nil {
 			err = io.ErrShortWrite
 		}
-		err = errors.Join(err, file.Close())
-		if exclusive {
-			// Only remove a file this attempt created exclusively.
-			err = errors.Join(err, os.Remove(filename))
+		return fmt.Errorf("write WAL header: %w", fail(err))
+	}
+	if chunk {
+		if err := wal.makeDurable(file, filename, !exclusive); err != nil {
+			return fail(err)
 		}
-		return fmt.Errorf("write WAL header: %w", err)
 	}
 	wal.DB = append(wal.DB, file)
 	return nil
+}
+
+// makeDurable syncs a new WAL file, then the directory that names it, so a
+// name that survives a power loss has a durable header. On a volume's first
+// open it also syncs every ancestor, through a symlinked base on both chains.
+func (wal *WAL) makeDurable(file *os.File, filename string, ancestors bool) error {
+	syncFile := file.Sync
+	if wal.syncFile != nil {
+		syncFile = func() error { return wal.syncFile(file) }
+	}
+	if err := syncFile(); err != nil {
+		return fmt.Errorf("sync new WAL file: %w", err)
+	}
+	dir := filepath.Dir(filename)
+	if !ancestors {
+		if err := wal.syncDirEntry(dir); err != nil {
+			return fmt.Errorf("sync WAL directory %s: %w", dir, err)
+		}
+		return nil
+	}
+	chains := []string{dir}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return fmt.Errorf("resolve WAL directory: %w", err)
+	}
+	if resolved != dir {
+		chains = append(chains, resolved)
+	}
+	for _, chain := range chains {
+		for d := chain; ; d = filepath.Dir(d) {
+			if err := wal.syncDirEntry(d); err != nil {
+				return fmt.Errorf("sync WAL directory %s: %w", d, err)
+			}
+			if filepath.Dir(d) == d {
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func (wal *WAL) syncDirEntry(dir string) error {
+	if wal.syncDir != nil {
+		return wal.syncDir(dir)
+	}
+	return fsyncDir(dir)
 }
 
 func (wal *WAL) write(file *os.File, data []byte) (int, error) {
