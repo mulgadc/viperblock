@@ -2,7 +2,9 @@ package viperblock
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -12,56 +14,93 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// dirSyncs records each directory the WAL syncs.
-type dirSyncs struct {
-	mu   sync.Mutex
-	dirs []string
-	err  error
+// syncLog records, in order, each file ("file:<path>") and directory
+// ("dir:<path>") sync of a WAL. failDir, if set, fails a directory sync.
+type syncLog struct {
+	mu      sync.Mutex
+	events  []string
+	headers map[string]int64
+	failDir func(dir string) error
 }
 
-func recordDirSyncs(wal *WAL) *dirSyncs {
-	d := &dirSyncs{}
-	wal.syncDir = func(dir string) error {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		d.dirs = append(d.dirs, dir)
-		return d.err
+func recordSyncs(wal *WAL) *syncLog {
+	l := &syncLog{headers: map[string]int64{}}
+	wal.syncFile = func(f *os.File) error {
+		l.mu.Lock()
+		l.events = append(l.events, "file:"+f.Name())
+		l.mu.Unlock()
+		return f.Sync()
 	}
-	return d
+	wal.syncDir = func(dir string) error {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.events = append(l.events, "dir:"+dir)
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			if info, err := e.Info(); err == nil && !e.IsDir() {
+				l.headers[filepath.Join(dir, e.Name())] = info.Size()
+			}
+		}
+		if l.failDir != nil {
+			return l.failDir(dir)
+		}
+		return nil
+	}
+	return l
 }
 
-func (d *dirSyncs) list() []string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return append([]string(nil), d.dirs...)
+func (l *syncLog) list() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.events...)
+}
+
+func indexOf(events []string, want string) int {
+	for i, e := range events {
+		if e == want {
+			return i
+		}
+	}
+	return -1
 }
 
 func chunkWALPath(vb *VB, num uint64) string {
 	return filepath.Join(vb.WAL.BaseDir, types.GetFilePath(types.FileTypeWALChunk, num, vb.GetVolume()))
 }
 
-// A rotation syncs the WAL directory after it creates the next generation, so
-// records that a later Flush acknowledges in that file survive a power loss.
-func TestRotationSyncsTheWALDirectory(t *testing.T) {
+// A rotation syncs the next generation's file, then its directory, so a name
+// that survives a power loss always has a durable header.
+func TestRotationSyncsTheNewFileThenItsDirectory(t *testing.T) {
 	vb, _ := newEnospcTestVB(t)
-	syncs := recordDirSyncs(&vb.WAL)
+	syncs := recordSyncs(&vb.WAL)
 
 	next := chunkWALPath(vb, vb.WAL.WallNum.Load()+1)
 	require.NoError(t, vb.WriteAt(0, bytes.Repeat([]byte{0x31}, int(vb.BlockSize))))
 	require.NoError(t, vb.WriteWALToChunk(true))
 
-	require.FileExists(t, next)
-	assert.Contains(t, syncs.list(), filepath.Dir(next))
+	events := syncs.list()
+	fileAt := indexOf(events, "file:"+next)
+	dirAt := indexOf(events, "dir:"+filepath.Dir(next))
+	require.GreaterOrEqual(t, fileAt, 0, "the new file was not synced: %v", events)
+	require.Greater(t, dirAt, fileAt, "the directory must be synced after the file: %v", events)
+	syncs.mu.Lock()
+	size := syncs.headers[next]
+	syncs.mu.Unlock()
+	assert.Equal(t, int64(vb.WALHeaderSize()), size, "the full header must exist at the directory sync")
+	for _, e := range events {
+		assert.False(t, strings.HasPrefix(e, "dir:") && e != "dir:"+filepath.Dir(next), "rotation synced an ancestor: %s", e)
+	}
 }
 
-// Opening a WAL in a directory that does not exist yet syncs the directory and
-// each parent, so the new directory entries are durable too.
+// Opening a WAL in a directory that does not exist yet syncs the new file,
+// then its directory, and every ancestor of that directory.
 func TestOpenWALSyncsANewDirectoryAndItsParents(t *testing.T) {
 	vb, _ := newEnospcTestVB(t)
-	wal := &WAL{BaseDir: t.TempDir(), WALMagic: vb.WAL.WALMagic}
-	syncs := recordDirSyncs(wal)
+	base := t.TempDir()
+	wal := &WAL{BaseDir: base, WALMagic: vb.WAL.WALMagic}
+	syncs := recordSyncs(wal)
 
-	path := filepath.Join(wal.BaseDir, "a", "b", "wal.bin")
+	path := filepath.Join(base, "a", "b", "wal.bin")
 	require.NoError(t, vb.OpenWAL(wal, path))
 	t.Cleanup(func() {
 		for _, f := range wal.DB {
@@ -69,37 +108,124 @@ func TestOpenWALSyncsANewDirectoryAndItsParents(t *testing.T) {
 		}
 	})
 
-	got := syncs.list()
-	for _, dir := range []string{filepath.Join(wal.BaseDir, "a", "b"), filepath.Join(wal.BaseDir, "a"), wal.BaseDir} {
-		assert.Contains(t, got, dir)
+	events := syncs.list()
+	for dir := filepath.Join(base, "a"); ; dir = filepath.Dir(dir) {
+		assert.Contains(t, events, "dir:"+dir)
+		if filepath.Dir(dir) == dir {
+			break
+		}
 	}
+	fileAt := indexOf(events, "file:"+path)
+	require.GreaterOrEqual(t, fileAt, 0, "the new file was not synced: %v", events)
+	assert.Contains(t, events[fileAt+1:], "dir:"+filepath.Dir(path), "the directory must be synced after the file")
 }
 
-// A failed directory sync fails the rotation and leaves the current generation
-// active, with no orphan file for the next one. A later rotation succeeds.
-func TestRotationFailsWhenTheWALDirectorySyncFails(t *testing.T) {
+// A WAL base reached through a symlink has two chains: the link's ancestors
+// keep the base reachable, and the target's ancestors hold the file.
+func TestOpenWALThroughASymlinkSyncsBothChains(t *testing.T) {
 	vb, _ := newEnospcTestVB(t)
-	syncs := recordDirSyncs(&vb.WAL)
-	syncs.err = syscall.EIO
+	root := t.TempDir()
+	target := filepath.Join(root, "real", "wal")
+	require.NoError(t, os.MkdirAll(target, 0o750))
+	linkParent := filepath.Join(root, "links")
+	require.NoError(t, os.MkdirAll(linkParent, 0o750))
+	link := filepath.Join(linkParent, "wal")
+	require.NoError(t, os.Symlink(target, link))
 
+	wal := &WAL{BaseDir: link, WALMagic: vb.WAL.WALMagic}
+	syncs := recordSyncs(wal)
+	require.NoError(t, vb.OpenWAL(wal, filepath.Join(link, "wal.bin")))
+	t.Cleanup(func() {
+		for _, f := range wal.DB {
+			_ = f.Close()
+		}
+	})
+
+	events := syncs.list()
+	assert.Contains(t, events, "dir:"+linkParent, "the link's parent")
+	assert.Contains(t, events, "dir:"+filepath.Join(root, "real"), "the target's parent")
+}
+
+// A failed sync of the new directory entry fails the rotation and leaves the
+// current generation active, with no file for the next one.
+func TestRotationFailsWhenTheNewDirectoryEntrySyncFails(t *testing.T) {
+	vb, _ := newEnospcTestVB(t)
 	num := vb.WAL.WallNum.Load()
 	active := vb.WAL.DB[len(vb.WAL.DB)-1]
 	next := chunkWALPath(vb, num+1)
+	syncs := recordSyncs(&vb.WAL)
+	failed := false
+	syncs.failDir = func(dir string) error {
+		if _, err := os.Stat(next); err == nil && dir == filepath.Dir(next) {
+			failed = true
+			return syscall.EIO
+		}
+		return nil
+	}
 	payload := bytes.Repeat([]byte{0x47}, int(vb.BlockSize))
 	require.NoError(t, vb.WriteAt(0, payload))
 
 	err := vb.WriteWALToChunk(true)
+	require.True(t, failed, "the directory sync after the create was not reached")
 	require.ErrorIs(t, err, syscall.EIO)
 	assert.Equal(t, num, vb.WAL.WallNum.Load(), "the generation must not advance")
 	assert.Same(t, active, vb.WAL.DB[len(vb.WAL.DB)-1], "the current file must stay active")
 	assert.NoFileExists(t, next, "the failed rotation must remove the file it created")
 
 	syncs.mu.Lock()
-	syncs.err = nil
+	syncs.failDir = nil
 	syncs.mu.Unlock()
 	require.NoError(t, vb.WriteWALToChunk(true))
 	assert.Equal(t, num+1, vb.WAL.WallNum.Load())
 	got, err := vb.ReadAt(0, uint64(len(payload)))
 	require.NoError(t, err)
 	assert.True(t, bytes.Equal(payload, got), "block 0 after the retried rotation")
+}
+
+// A failed directory sync on the first open leaves an empty file, which a
+// retry of the same open accepts.
+func TestOpenWALRetriesAfterADirectorySyncFailure(t *testing.T) {
+	vb, _ := newEnospcTestVB(t)
+	base := t.TempDir()
+	wal := &WAL{BaseDir: base, WALMagic: vb.WAL.WALMagic}
+	path := filepath.Join(base, "wal.bin")
+	syncs := recordSyncs(wal)
+	syncs.failDir = func(dir string) error {
+		if _, err := os.Stat(path); err == nil && dir == base {
+			return syscall.EIO
+		}
+		return nil
+	}
+
+	require.ErrorIs(t, vb.OpenWAL(wal, path), syscall.EIO)
+	assert.Empty(t, wal.DB)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Zero(t, info.Size(), "a failed open must leave the file empty")
+
+	syncs.mu.Lock()
+	syncs.failDir = nil
+	syncs.mu.Unlock()
+	require.NoError(t, vb.OpenWAL(wal, path))
+	t.Cleanup(func() {
+		for _, f := range wal.DB {
+			_ = f.Close()
+		}
+	})
+	require.Len(t, wal.DB, 1)
+}
+
+// The block-to-object WAL is never synced by a guest flush, so its open
+// syncs no directory.
+func TestBlockToObjectWALOpenSyncsNoDirectory(t *testing.T) {
+	vb, _ := newEnospcTestVB(t)
+	wal := &WAL{BaseDir: t.TempDir(), WALMagic: vb.BlockToObjectWAL.WALMagic}
+	syncs := recordSyncs(wal)
+	require.NoError(t, vb.OpenWAL(wal, filepath.Join(wal.BaseDir, "blocks.bin")))
+	t.Cleanup(func() {
+		for _, f := range wal.DB {
+			_ = f.Close()
+		}
+	})
+	assert.Empty(t, syncs.list())
 }
