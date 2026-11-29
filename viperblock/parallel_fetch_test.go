@@ -24,6 +24,11 @@ import (
 // inherited reads stay serial.
 const fragRequestFetchBound = 8
 
+// fanoutCompetitors is the number of other reads at which a fragmented read
+// must stop taking extra fetchers: five in flight. A literal, not the
+// production constant, so a changed threshold fails the tests.
+const fanoutCompetitors = 4
+
 const (
 	fragVolumeBytes = 16 << 20
 	// fragBlocks are written evens then odds, one chunk each, so every block
@@ -959,7 +964,7 @@ func TestFragmentedRead_SoloFanOutYieldsToCompetitors(t *testing.T) {
 			block := uint64(rmwBlock + ctx.Value(fragRequestKey{}).(int) - 2)
 			return vb.WriteAtCtx(ctx, block*bs+512, patch)
 		}, func(t *testing.T, vb *VB) {
-			for k := range uint64(fetchFanoutReads) {
+			for k := range uint64(fanoutCompetitors) {
 				block := rmwBlock + k
 				want := bytes.Clone(written[block*bs : (block+1)*bs])
 				copy(want[512:], patch)
@@ -1028,11 +1033,11 @@ func TestFragmentedRead_SoloFanOutYieldsToCompetitors(t *testing.T) {
 			}
 			assert.True(t, sb.quietFor(1, quietWindow), "a sole read fanned out past the per-request bound")
 
-			// fetchFanoutReads competitors, each its own request, put the
-			// volume over the fan-out threshold.
-			compDone := make(chan error, fetchFanoutReads)
-			comps := make([]int, 0, fetchFanoutReads)
-			for k := range fetchFanoutReads {
+			// Four competitors, each its own request, put five reads in flight,
+			// one over the threshold the plan sets.
+			compDone := make(chan error, fanoutCompetitors)
+			comps := make([]int, 0, fanoutCompetitors)
+			for k := range fanoutCompetitors {
 				req := 2 + k
 				comps = append(comps, req)
 				go func() {
@@ -1287,9 +1292,9 @@ func TestInheritedRead_FragmentedSnapshotStaysSerial(t *testing.T) {
 	}
 }
 
-// TestFragmentedRead_FanOutWithOneCompetitor: with one other read in flight on
-// the volume, a fragmented read still fetches its runs in parallel.
-func TestFragmentedRead_FanOutWithOneCompetitor(t *testing.T) {
+// TestFragmentedRead_FanOutBesideThreeCompetitors: with three other reads in
+// flight, four in all, a fragmented read still fetches its runs in parallel.
+func TestFragmentedRead_FanOutBesideThreeCompetitors(t *testing.T) {
 	const volumeName = "vol-frag-one-competitor"
 	root, written := seedFragmentedVolume(t, volumeName, nil)
 	bs := uint64(DefaultBlockSize)
@@ -1304,18 +1309,20 @@ func TestFragmentedRead_FanOutWithOneCompetitor(t *testing.T) {
 		switch c.req {
 		case 1:
 			holdFor(t, soloHold)
-		case 2:
+		default:
 			holdFor(t, compHold)
 		}
 		return nil
 	}
 
-	compDone := make(chan error, 1)
-	go func() {
-		_, err := reader.ReadAtCtx(context.WithValue(context.Background(), fragRequestKey{}, 2), 40*bs, bs)
-		compDone <- err
-	}()
-	sb.awaitPayload(t, 2)
+	compDone := make(chan error, fanoutCompetitors-1)
+	for req := 2; req <= fanoutCompetitors; req++ {
+		go func() {
+			_, err := reader.ReadAtCtx(context.WithValue(context.Background(), fragRequestKey{}, req), 40*bs, bs)
+			compDone <- err
+		}()
+		sb.awaitPayload(t, req)
+	}
 
 	soloDone := make(chan error, 1)
 	var soloGot []byte
@@ -1327,12 +1334,14 @@ func TestFragmentedRead_FanOutWithOneCompetitor(t *testing.T) {
 	sb.awaitPayload(t, 1)
 	sb.quietFor(1, quietWindow)
 	_, peak, _, _ := sb.stat(1)
-	assert.Greater(t, peak, 1, "a fragmented read with one competitor fetched its runs serially")
+	assert.Greater(t, peak, 1, "a fragmented read beside three competitors fetched its runs serially")
 	assert.LessOrEqual(t, peak, fragRequestFetchBound)
 
 	close(soloHold)
 	require.NoError(t, <-soloDone)
 	require.Equal(t, written[:length], soloGot)
 	close(compHold)
-	require.NoError(t, <-compDone)
+	for range fanoutCompetitors - 1 {
+		require.NoError(t, <-compDone)
+	}
 }

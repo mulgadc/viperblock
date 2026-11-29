@@ -373,22 +373,37 @@ func BenchmarkParallelFetch(b *testing.B) {
 				start := func() {
 					vb = pfbOpen(b, writeRoot, name, 0, delay, true)
 					stop = make(chan struct{})
+					// Timing starts once every reader has finished a backend read.
+					var ready sync.WaitGroup
+					ready.Add(readers)
 					for j := range readers {
 						wg.Go(func() {
+							first := true
 							for k := j; ; k += readers {
 								select {
 								case <-stop:
+									if first {
+										ready.Done()
+									}
 									return
 								default:
 								}
 								if _, err := vb.ReadAtCtx(ctx, uint64(k%pfbWindows)*window, window); err != nil {
 									b.Error(err)
+									if first {
+										ready.Done()
+									}
 									return
 								}
 								bgReads.Add(1)
+								if first {
+									first = false
+									ready.Done()
+								}
 							}
 						})
 					}
+					ready.Wait()
 				}
 				halt := func() {
 					close(stop)
@@ -429,8 +444,24 @@ func BenchmarkParallelFetch(b *testing.B) {
 			vb := pfbOpen(b, root, name, 0, delay, false)
 			stop := make(chan struct{})
 			var wg sync.WaitGroup
+			// Registered before any reader starts, so a failure stops and joins
+			// them before the fixture is cleaned up.
+			b.Cleanup(func() {
+				close(stop)
+				wg.Wait()
+			})
+			var ready sync.WaitGroup
+			ready.Add(3)
 			for j := range 3 {
 				wg.Go(func() {
+					first := true
+					done := func() {
+						if first {
+							first = false
+							ready.Done()
+						}
+					}
+					defer done()
 					for k := j; ; k += 3 {
 						select {
 						case <-stop:
@@ -441,9 +472,11 @@ func BenchmarkParallelFetch(b *testing.B) {
 							b.Error(err)
 							return
 						}
+						done()
 					}
 				})
 			}
+			ready.Wait()
 			b.SetBytes(int64(bs))
 			b.ReportAllocs()
 			i := 0
@@ -455,8 +488,6 @@ func BenchmarkParallelFetch(b *testing.B) {
 				}
 			}
 			b.StopTimer()
-			close(stop)
-			wg.Wait()
 		})
 
 		// Each op starts a sole cold fragmented 1 MiB read and holds its chunk

@@ -5735,8 +5735,8 @@ func (vb *VB) readRun(ctx context.Context, cb ConsecutiveBlock, extra int, extra
 const requestFetchWorkers = 8
 
 // fetchFanoutReads is the most reads in flight on the volume at which a
-// fragmented read still gets extra fetchers, so at most 32 of its backend
-// reads are in flight at once.
+// fragmented read gets extra fetchers: a fan-out of 32 at four reads. Each
+// worker checks the count before it claims a run, so a run claimed then ends.
 const fetchFanoutReads = 4
 
 // readRunAt is readRun on the slice of data that cb covers.
