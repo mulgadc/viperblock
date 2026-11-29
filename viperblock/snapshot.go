@@ -512,6 +512,18 @@ func (vb *VB) CopySnapshotMeta(srcSnapshotID, dstSnapshotID string) (*SnapshotSt
 		return nil, fmt.Errorf("copy snapshot: probe destination %s: %w", dstSnapshotID, err)
 	}
 
+	// Publish the copy before reading the source, as CreateSnapshot does, so
+	// a sweep that no longer sees a deleted source still sees the copy.
+	if err := vb.writeSnapshotMarker(context.Background(), dstSnapshotID); err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			vb.withdrawSnapshotIntent(dstSnapshotID)
+		}
+	}()
+
 	src, err := vb.readSnapshotState(srcSnapshotID)
 	if err != nil {
 		return nil, fmt.Errorf("copy snapshot: source %s: %w", srcSnapshotID, err)
@@ -534,18 +546,6 @@ func (vb *VB) CopySnapshotMeta(srcSnapshotID, dstSnapshotID string) (*SnapshotSt
 	if err != nil {
 		return nil, fmt.Errorf("copy snapshot: read source checkpoint %s: %w", srcSnapshotID, err)
 	}
-
-	// Publish the copy before it exists, as CreateSnapshot does, so a sweep
-	// that no longer sees the source still sees the copy in progress.
-	if err := vb.writeSnapshotMarker(context.Background(), dstSnapshotID); err != nil {
-		return nil, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			vb.withdrawSnapshotIntent(dstSnapshotID)
-		}
-	}()
 
 	// Everything describing the frozen map (SeqNum, ObjectNum, block sizes,
 	// BlockCount, HasFlatSection) and the source's encryption identity is

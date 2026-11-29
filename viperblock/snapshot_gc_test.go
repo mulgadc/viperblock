@@ -540,3 +540,46 @@ func TestSnapshotGC_ReusedSnapshotIDIsReadAgain(t *testing.T) {
 	overwriteAndSweep(t, mv, vb)
 	cloneReads(t, mv, vb, "snap-reused", "vol-reused-clone", second)
 }
+
+// A snapshot whose volume-marker write fails withdraws its intent record.
+func TestSnapshotGC_MarkerWriteFailureWithdrawsIntent(t *testing.T) {
+	mv := newMapVolume(t, volumeSize, nil)
+	vb, _ := mv.create(t, 5)
+	vb.GCSnapshotReclaim = true
+	writeDrain(t, vb, 0, randomBlockData(4))
+	snap := mv.snapshotter(t)
+	fb, ok := snap.Backend.(*file.Backend)
+	require.True(t, ok)
+	wrapped := &failingMarkerBackend{Backend: fb}
+	wrapped.failMarkerWrite.Store(true)
+	snap.Backend = wrapped
+	_, err := snap.CreateSnapshot("snap-nomarker")
+	require.Error(t, err)
+
+	garbage := overwriteAndSweep(t, mv, vb)
+	assertAllGone(t, vb, mv.name, garbage)
+}
+
+// A copy publishes its intent before it reads the source, and a copy that
+// fails withdraws it; a copy that commits is pinned like any snapshot.
+func TestSnapshotGC_CopySnapshot(t *testing.T) {
+	mv := newMapVolume(t, volumeSize, nil)
+	vb, _ := mv.create(t, 5)
+	vb.GCSnapshotReclaim = true
+	original := randomBlockData(4)
+	writeDrain(t, vb, 0, original)
+	snap := mv.snapshotter(t)
+	_, err := snap.CreateSnapshot("snap-src")
+	require.NoError(t, err)
+
+	_, err = snap.CopySnapshotMeta("snap-missing", "snap-copy-failed")
+	require.Error(t, err)
+	_, err = snap.CopySnapshotMeta("snap-src", "snap-copy")
+	require.NoError(t, err)
+	require.NoError(t, os.RemoveAll(filepath.Join(mv.root, "snap-src")))
+
+	overwriteAndSweep(t, mv, vb)
+	cloneReads(t, mv, vb, "snap-copy", "vol-copy-clone", original)
+	garbage := overwriteAndSweep(t, mv, vb)
+	assertAllGone(t, vb, mv.name, garbage)
+}

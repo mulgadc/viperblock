@@ -60,6 +60,7 @@ func (vb *VB) writeSnapshotMarker(ctx context.Context, snapshotID string) error 
 		return fmt.Errorf("write snapshot intent record: %w", err)
 	}
 	if err := vb.Backend.WriteCtx(ctx, types.FileTypeSnapshotMarker, 0, &headers, &payload); err != nil {
+		vb.withdrawSnapshotIntent(snapshotID)
 		return fmt.Errorf("write snapshot marker: %w", err)
 	}
 	return nil
