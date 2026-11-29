@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -97,6 +98,9 @@ var region string
 var access_key string
 var secret_key string
 var host string
+
+// fallback_hosts are the other S3 gates, most preferred first, comma separated.
+var fallback_hosts []string
 var base_dir string
 
 // wal_base_dir mirrors viperblock.VB.WALBaseDir. Optional: empty routes the
@@ -233,6 +237,9 @@ func (p *ViperBlockPlugin) Config(key string, value string) error {
 	} else if key == "host" {
 		host = value
 		return nil
+	} else if key == "fallback_hosts" {
+		fallback_hosts = parseHostList(value)
+		return nil
 	} else if key == "base_dir" {
 		base_dir = value
 		return nil
@@ -289,6 +296,17 @@ func (p *ViperBlockPlugin) Config(key string, value string) error {
 	}
 
 	return nil
+}
+
+// parseHostList splits a comma-separated host list and drops empty entries.
+func parseHostList(value string) []string {
+	var out []string
+	for h := range strings.SplitSeq(value, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 func (p *ViperBlockPlugin) ConfigComplete() error {
@@ -408,7 +426,8 @@ func (p *ViperBlockPlugin) open(readonly bool,
 		Region:     region,
 		AccessKey:  access_key,
 		SecretKey:  secret_key,
-		Host:       host,
+		Host:          host,
+		FallbackHosts: fallback_hosts,
 	}
 
 	vbconfig := viperblock.VB{
@@ -445,7 +464,7 @@ func (p *ViperBlockPlugin) open(readonly bool,
 
 	// Credentials on cfg are deliberately not logged.
 	slog.Info("creating viperblock backend", "backend", "s3", "volume", cfg.VolumeName,
-		"bucket", cfg.Bucket, "region", cfg.Region, "endpoint", cfg.Host)
+		"bucket", cfg.Bucket, "region", cfg.Region, "endpoint", cfg.Host, "fallbackEndpoints", cfg.FallbackHosts)
 	vb, err := newVolume(&vbconfig, cfg)
 	if err != nil {
 		return &ViperBlockConnection{}, nbdkit.PluginError{Errmsg: fmt.Sprintf("Could not create Viperblock backend: %v", err)}

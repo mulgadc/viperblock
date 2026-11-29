@@ -401,7 +401,7 @@ func (backend *Backend) InitReadOnlyCtx(ctx context.Context) error {
 	// HTTP/1.1, which is now the default, the header is honoured and costs a
 	// round trip ahead of every chunk body to guard against a rejection this
 	// backend does not expect.
-	backend.config.s3Client = s3.New(s3.Options{
+	opts := s3.Options{
 		BaseEndpoint:                 aws.String(normalizeEndpoint(backend.config.Host)),
 		UsePathStyle:                 true,
 		ContinueHeaderThresholdBytes: -1,
@@ -416,9 +416,34 @@ func (backend *Backend) InitReadOnlyCtx(ctx context.Context) error {
 				return stack.Deserialize.Add(backend.newPoolPressureMiddleware(), middleware.After)
 			},
 		},
-	})
+	}
+	backend.addGateFailover(&opts)
+	backend.config.s3Client = s3.New(opts)
 
 	return nil
+}
+
+// addGateFailover routes requests over the gate list when the config names
+// fallback gates. Without them the client is exactly the single-gate one.
+func (backend *Backend) addGateFailover(opts *s3.Options) {
+	gates := gateList(backend.config.Host, backend.config.FallbackHosts)
+	if len(gates) < 2 || !gateFailoverEnabled() {
+		return
+	}
+	set := newGateSet(gates, backend.config.gateTiming, func() *slog.Logger { return backend.log })
+	set.probe = func(ctx context.Context) error {
+		_, err := backend.config.s3Client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(backend.config.Bucket)},
+			func(o *s3.Options) { o.RetryMaxAttempts = 1 })
+		if err != nil && classifyGateErr(err) != gateAnswered {
+			return err
+		}
+		return nil
+	}
+	opts.EndpointResolverV2 = &gateResolver{set: set, base: s3.NewDefaultEndpointResolverV2()}
+	opts.APIOptions = append(opts.APIOptions, func(stack *middleware.Stack) error {
+		return stack.Finalize.Insert(set, "Retry", middleware.After)
+	})
+	backend.log.Info("S3 gate failover enabled", "volumeName", backend.config.VolumeName, "gates", gates)
 }
 
 func (backend *Backend) Open(fname string) error {

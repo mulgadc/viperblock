@@ -41,6 +41,7 @@ func resetPluginConfigState() {
 	access_key = ""
 	secret_key = ""
 	host = ""
+	fallback_hosts = nil
 	base_dir = ""
 	wal_base_dir = ""
 	encryption_key_file = ""
@@ -1614,4 +1615,26 @@ func TestGCSnapshotReclaimOffByDefaultAndParsed(t *testing.T) {
 	require.NoError(t, p.Config("gc_snapshot_reclaim", "false"))
 	assert.False(t, gc_snapshot_reclaim)
 	assert.Error(t, p.Config("gc_snapshot_reclaim", "maybe"))
+}
+
+// TestOpen_PassesFallbackHosts pins that the fallback_hosts parameter reaches
+// the S3 backend config in order, without empty entries.
+func TestOpen_PassesFallbackHosts(t *testing.T) {
+	resetPluginConfigState()
+	defer resetPluginConfigState()
+
+	p := &ViperBlockPlugin{}
+	require.NoError(t, p.Config("host", "https://127.0.0.1:8443"))
+	require.NoError(t, p.Config("fallback_hosts", " https://10.0.0.2:8443, ,https://192.168.1.2:8443 "))
+	volume = "vol-fallback"
+	base_dir = t.TempDir()
+
+	var got s3.S3Config
+	_, err := p.open(false, func(_ *viperblock.VB, cfg s3.S3Config) (*viperblock.VB, error) {
+		got = cfg
+		return nil, errors.New("stop after config")
+	}, (*viperblock.VB).OpenWAL)
+	require.Error(t, err)
+	assert.Equal(t, "https://127.0.0.1:8443", got.Host)
+	assert.Equal(t, []string{"https://10.0.0.2:8443", "https://192.168.1.2:8443"}, got.FallbackHosts)
 }
