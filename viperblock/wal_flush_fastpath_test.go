@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -88,16 +89,31 @@ func TestShardedFlushOfThreeShardsSyncsEachOnce(t *testing.T) {
 	}
 }
 
-// A clean shard whose rollback failed still fails every flush, even one whose
-// records are all in other shards.
+// A sync that clears a shard's flag while a torn append holds the shard, and
+// whose rollback then fails, leaves the shard clean with a latched error. Every
+// later flush must still fail, even one whose records are in other shards.
 func TestShardedFlushReportsACleanPoisonedShard(t *testing.T) {
 	_, vb := newShardEnv(t, nil)
-	poisoned := vb.ShardedWAL.Shards[7]
-	failed := errors.New("injected rollback failure")
-	poisoned.rollbackErr.Store(&failed)
-	require.False(t, poisoned.dirty.Load())
+	sw := vb.ShardedWAL
+	shard := sw.Shards[0]
+	writeBlock(t, vb, 0, sentinelBlock(0))
+	require.NoError(t, vb.flushWrites())
+	require.True(t, shard.dirty.Load())
+
+	shortOnce(sw)
+	synced := make(chan error, 1)
+	sw.truncateFile = func(*os.File, int64) error {
+		go func() { synced <- shard.sync() }()
+		require.Eventually(t, func() bool { return !shard.dirty.Load() }, 5*time.Second, time.Millisecond)
+		return errors.New("injected truncate failure")
+	}
+	writeBlock(t, vb, 16, sentinelBlock(16))
+	require.Error(t, vb.Flush())
+	require.NoError(t, <-synced)
+	sw.truncateFile = nil
+	require.False(t, shard.dirty.Load(), "the racing sync left the shard clean")
+	require.NotNil(t, shard.rollbackErr.Load())
 
 	writeBlock(t, vb, 1, sentinelBlock(1))
-	err := vb.Flush()
-	require.ErrorIs(t, err, failed)
+	require.Error(t, vb.Flush(), "a clean shard with a failed rollback must fail the flush")
 }
