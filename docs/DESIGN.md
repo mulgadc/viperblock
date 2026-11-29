@@ -366,7 +366,7 @@ What a sweep does with a snapshot of this volume depends on `VB.GCSnapshotReclai
 - **Off:** any committed snapshot of the volume, or a moved marker, latches GC off for the instance. Turn reclaim on only when every snapshot writer of the volume writes the intent record.
 - **On:** the sweep reads each own snapshot's checkpoint once and never deletes a chunk its own section names; a moved marker makes the next sweep rebuild the view. Pins only grow within a process: a deleted snapshot stops pinning when the volume is next opened. A snapshot of a clone can name this volume's chunks through its flat section; those chunks are also in the snapshot the clone came from, which pins them while it exists.
 
-**Snapshot chains: the caller contract.** A clone, a snapshot of that clone and every level below it read chunks of each ancestor volume. GC keeps them safe only if the caller keeps two rules, which Spinifex enforces (`InvalidSnapshot.InUse` and `VolumeInUse`):
+**Snapshot chains: the caller contract.** A clone, a snapshot of that clone and every level below it read chunks of each ancestor volume. GC keeps them safe only if the caller keeps two rules. Spinifex refuses the deletes that break them (`InvalidSnapshot.InUse` and `VolumeInUse`), but two races can still break them there: a snapshot of a volume that is already being deleted, and a clone created while its source snapshot is being deleted.
 - A snapshot stays while a volume made from it exists.
 - A volume stays while it has snapshots.
 

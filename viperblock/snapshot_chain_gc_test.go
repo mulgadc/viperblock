@@ -223,11 +223,15 @@ func TestSnapshotChainGC_GuardedDeletesKeepEverySurvivor(t *testing.T) {
 			t.Run(fmt.Sprintf("reclaim=%v/delete=%v", reclaim, set), func(t *testing.T) {
 				failures, reclaimed := runChainCase(t, reclaim, set)
 				require.Empty(t, failures, "ADR-0003:S7: GC deleted data a survivor of the chain needs; check the snapshot view in snapshot_gc.go")
-				if reclaim {
-					for _, vol := range []string{"A", "B", "C"} {
-						if !slices.Contains(set, vol) {
-							require.Positive(t, reclaimed[vol], "volume %s must reclaim its overwritten chunks", vol)
-						}
+				ownSnapshot := map[string]string{"A": "S1", "B": "S2", "C": "S3"}
+				for _, vol := range []string{"A", "B", "C"} {
+					if slices.Contains(set, vol) {
+						continue
+					}
+					if reclaim || slices.Contains(set, ownSnapshot[vol]) {
+						require.Positive(t, reclaimed[vol], "volume %s must reclaim its overwritten chunks", vol)
+					} else {
+						require.Zero(t, reclaimed[vol], "volume %s has a snapshot, so with reclaim off GC stays latched", vol)
 					}
 				}
 			})
@@ -276,11 +280,24 @@ func TestSnapshotChainGC_DescendantSnapshotInFlightDuringSourceSweep(t *testing.
 
 			mvB := &mapVolume{root: mv.root, name: c.names["B"], size: mv.size, clock: mv.clock}
 			release, done := mvB.gatedSnapshot(t, c.names["S2"])
-			for range 2 {
-				c.write(t, "A", 0)
-				c.write(t, "A", 1)
-			}
+			before := c.chunkFiles(t, "A")
+			c.write(t, "A", 0)
+			c.write(t, "A", 1)
+			garbage := c.chunkFiles(t, "A")
+			c.write(t, "A", 0)
+			c.write(t, "A", 1)
 			mv.sweepPastDeferral(t, c.vols["A"])
+			after := c.chunkFiles(t, "A")
+			swept := 0
+			for name := range garbage {
+				_, old := before[name]
+				if _, kept := after[name]; !old && !kept {
+					swept++
+				}
+			}
+			if reclaim {
+				require.Positive(t, swept, "with reclaim on, A reclaims its own garbage while the clone's snapshot is in flight")
+			}
 			close(release)
 			require.NoError(t, <-done)
 
@@ -344,6 +361,9 @@ func TestSnapshotChainGC_DeletingOneOfTwoSnapshotsReleasesOnlyItsChunks(t *testi
 	assertAllPresent(t, vb, mv.name, onlyS2)
 
 	require.NoError(t, os.RemoveAll(filepath.Join(mv.root, "snap-drop")))
+	writeDrain(t, vb, 0, randomBlockData(chainRegion))
+	mv.sweepPastDeferral(t, vb)
+	assertAllPresent(t, vb, mv.name, onlyS2)
 	vb.Detach()
 	re, _, err := mv.open(t, 3)
 	require.NoError(t, err)
