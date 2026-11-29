@@ -286,7 +286,8 @@ func TestShardedWAL_RotationKeepsGenerationOnFailure(t *testing.T) {
 // syncs the whole path again.
 func TestShardedWAL_DirSyncCoversThePathToTheWALBase(t *testing.T) {
 	_, vb := newShardEnv(t, nil)
-	walBase := filepath.Join(t.TempDir(), "wal-device", "wal")
+	existing := t.TempDir()
+	walBase := filepath.Join(existing, "mnt", "wal-device", "wal")
 	vb.ShardedWAL = NewShardedWAL(walBase, vb.WAL.WALMagic)
 	var synced []string
 	failAt := filepath.Clean(walBase)
@@ -309,6 +310,8 @@ func TestShardedWAL_DirSyncCoversThePathToTheWALBase(t *testing.T) {
 		}
 	}
 	assert.Contains(t, synced, filepath.Dir(walBase), "the WAL base's own entry must be synced")
+	assert.Contains(t, synced, filepath.Join(existing, "mnt"), "every created ancestor's entry must be synced")
+	assert.Contains(t, synced, existing, "the first existing directory above the created ones must be synced")
 }
 
 // TestShardedWAL_RotationRefusesALeftoverShardWithRecords: an empty or

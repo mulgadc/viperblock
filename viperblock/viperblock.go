@@ -27,7 +27,6 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1131,28 +1130,20 @@ func (sw *ShardedWAL) truncate(f *os.File, size int64) error {
 	return f.Truncate(size)
 }
 
-// mkdirDurable creates dir and any missing parents, then syncs dir, every
-// ancestor up to and including the WAL base, and the base's parent, so no
-// entry on the path to a shard file can be lost to a power cut.
+// mkdirDurable creates dir and any missing parents, then syncs dir and every
+// ancestor up to the root. A retry cannot tell which ancestors an earlier
+// attempt created, so every attempt syncs them all; a clean directory is cheap.
 func (sw *ShardedWAL) mkdirDurable(dir string) error {
 	dir = filepath.Clean(dir)
 	if err := os.MkdirAll(dir, 0750); err != nil {
 		return err
 	}
-	base := filepath.Clean(sw.BaseDir)
-	for d := dir; ; {
+	for d := dir; ; d = filepath.Dir(d) {
 		if err := sw.syncDirEntry(d); err != nil {
 			return fmt.Errorf("sync WAL directory %s: %w", d, err)
 		}
-		parent := filepath.Dir(d)
-		if d == base || parent == d || !strings.HasPrefix(d, base) {
+		if filepath.Dir(d) == d {
 			return nil
-		}
-		d = parent
-		if d == base {
-			if err := sw.syncDirEntry(filepath.Dir(base)); err != nil {
-				return fmt.Errorf("sync WAL directory %s: %w", filepath.Dir(base), err)
-			}
 		}
 	}
 }

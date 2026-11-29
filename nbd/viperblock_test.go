@@ -1678,3 +1678,40 @@ func TestShardedEncryptedFlushReportsAFailedShard(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, data, got)
 }
+
+// TestShardedEncryptedFlushReportsAFailedSync: the append lands but the
+// covering fsync fails (fsync on a pipe returns EINVAL), so a guest FLUSH and
+// the write-then-flush pair nbdkit uses for FUA fail; both succeed once the
+// shard can sync again.
+func TestShardedEncryptedFlushReportsAFailedSync(t *testing.T) {
+	raw := bytes.Repeat([]byte{0x67}, masterkey.MasterKeySize)
+	aead, err := masterkey.NewAEAD(raw)
+	require.NoError(t, err)
+	vb := newWriteBufferVolume(t, t.TempDir(), 1, &masterkey.Key{AEAD: aead, Fingerprint: masterkey.Fingerprint(raw)})
+	t.Cleanup(vb.Detach)
+	require.NoError(t, vb.InitMapDeltaCtx(context.Background(), true))
+	require.NoError(t, vb.SaveState())
+	vb.UseShardedWAL = true
+	vb.ShardedWAL = viperblock.NewShardedWAL(vb.WAL.BaseDir, vb.WAL.WALMagic)
+	vb.ShardedWAL.WallNum.Store(vb.WAL.WallNum.Add(1))
+	require.NoError(t, vb.OpenShardedWAL())
+	conn := &ViperBlockConnection{vb: vb}
+
+	shard := vb.ShardedWAL.Shards[0]
+	good := shard.DB
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
+	go func() { _, _ = io.Copy(io.Discard, r) }()
+	shard.DB = w
+
+	data := bytes.Repeat([]byte{0x71}, 4096)
+	require.NoError(t, conn.PWrite(data, 0, 0))
+	require.Error(t, conn.Flush(0), "FLUSH must fail while its covering sync fails")
+	require.NoError(t, conn.PWrite(data, 4096*16, 0))
+	require.Error(t, conn.Flush(0), "a FUA write must fail while its covering sync fails")
+
+	shard.DB = good
+	require.NoError(t, conn.PWrite(data, 4096*32, 0))
+	require.NoError(t, conn.Flush(0), "FLUSH must succeed once the shard syncs")
+}
