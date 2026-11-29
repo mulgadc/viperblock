@@ -49,16 +49,10 @@ func TestCreateSnapshot_OwningPath_FlushesPendingWritesBeforeFreeze(t *testing.T
 	})
 }
 
-// TestCreateSnapshot_NonOwningPath_MissesWritesDurableAfterLoad documents a
-// BUG: on the non-owning path (a VB that never opened its own WAL, e.g.
-// spinifex's snapshotRunningVolume flow), CreateSnapshot skips its
-// flush/drain step and freezes whatever map it already loaded, so writes the
-// real owner drains afterward are silently missing.
-//
-// EXPECTED-CORRECT: a snapshot should observe every write durable at the
-// moment CreateSnapshot was invoked, regardless of which VB instance
-// performed it.
-func TestCreateSnapshot_NonOwningPath_MissesWritesDurableAfterLoad(t *testing.T) {
+// TestCreateSnapshot_NonOwningPath_SeesWritesDurableAfterLoad: on the
+// non-owning path, CreateSnapshot loads the map again after its marker, so a
+// write the owner made durable after the reader's first load is in the snapshot.
+func TestCreateSnapshot_NonOwningPath_SeesWritesDurableAfterLoad(t *testing.T) {
 	backend := BackendTest{
 		Name:          "file_nonowning",
 		BackendType:   FileBackend,
@@ -115,10 +109,8 @@ func TestCreateSnapshot_NonOwningPath_MissesWritesDurableAfterLoad(t *testing.T)
 	require.NoError(t, err)
 	require.NotNil(t, snap)
 
-	// BUG: ObjectNum is stale-low, reflecting the reader's load-time
-	// counter rather than the true high-water at snapshot time.
-	assert.Less(t, snap.ObjectNum, owner.ObjectNum.Load(),
-		"BUG: non-owning CreateSnapshot's ObjectNum lags the true high-water at snapshot time")
+	assert.Equal(t, owner.ObjectNum.Load(), snap.ObjectNum,
+		"non-owning CreateSnapshot's ObjectNum is the high-water at snapshot time")
 
 	clone := createCloneVB(t, owner, snapshotID)
 
@@ -127,12 +119,9 @@ func TestCreateSnapshot_NonOwningPath_MissesWritesDurableAfterLoad(t *testing.T)
 	require.NoError(t, err)
 	assert.Equal(t, blockAData, got, "pre-load durable write must be visible")
 
-	// BUG: block 1 was durable before CreateSnapshot ran, but the reader's
-	// frozen map never saw it, so the clone reads it as never-written.
 	got, err = clone.ReadAt(uint64(DefaultBlockSize), uint64(DefaultBlockSize))
-	assert.ErrorIs(t, err, ErrZeroBlock,
-		"BUG: a write durable before CreateSnapshot was called is silently missing from the snapshot on the non-owning path")
-	assert.Equal(t, make([]byte, DefaultBlockSize), got)
+	require.NoError(t, err)
+	assert.Equal(t, blockBData, got, "a write durable before CreateSnapshot ran is in the snapshot")
 }
 
 // TestCreateSnapshot_OwningPath_ObjectNumAtLeastReferencedChunks pins that

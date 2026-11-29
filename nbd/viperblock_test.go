@@ -1601,3 +1601,17 @@ func TestGCEnabledByDefaultAndExplicitOffStillDisables(t *testing.T) {
 	require.NoError(t, p.Config("gc_enabled", "true"))
 	assert.True(t, gc_enabled)
 }
+
+func TestGCSnapshotReclaimOffByDefaultAndParsed(t *testing.T) {
+	saved := gc_snapshot_reclaim
+	t.Cleanup(func() { gc_snapshot_reclaim = saved })
+
+	assert.False(t, gcSnapshotReclaimAtStart, "snapshot reclaim stays off until an operator turns it on")
+
+	p := &ViperBlockPlugin{}
+	require.NoError(t, p.Config("gc_snapshot_reclaim", "true"))
+	assert.True(t, gc_snapshot_reclaim)
+	require.NoError(t, p.Config("gc_snapshot_reclaim", "false"))
+	assert.False(t, gc_snapshot_reclaim)
+	assert.Error(t, p.Config("gc_snapshot_reclaim", "maybe"))
+}

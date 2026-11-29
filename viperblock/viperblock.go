@@ -49,7 +49,7 @@ const DefaultChunkUploadInterval time.Duration = 30 * time.Second
 // DefaultGCInterval is how often the background chunk uploader also runs a
 // chunk GC sweep, when GCEnabled and GCInterval is left at zero. Longer than
 // DefaultChunkUploadInterval: a sweep's first run per VB lifetime does a
-// bucket-wide scan (see ensureGCSnapshotSafe), and reclaiming is not urgent.
+// bucket-wide scan (see refreshGCPins), and reclaiming is not urgent.
 const DefaultGCInterval time.Duration = 5 * time.Minute
 
 // DefaultCacheBlocks is the plaintext block cache size, in blocks, that a
@@ -528,10 +528,15 @@ type VB struct {
 	stateReadRetryBackoff time.Duration
 
 	// GCEnabled turns on chunk garbage collection: deleting superseded chunk
-	// objects no live block references. Default false — opt-in, since a
-	// volume that is swept must satisfy the snapshot-ancestry rules in
-	// ensureGCSnapshotSafe and gcSnapshotMarkerMoved.
+	// objects that no live block and no snapshot of this volume references
+	// (see refreshGCPins). Default false.
 	GCEnabled bool
+
+	// GCSnapshotReclaim lets GC reclaim chunks on a volume that has snapshots,
+	// keeping every chunk a snapshot of it names. Off, any snapshot of the
+	// volume turns GC off for the process. Turn on only when every snapshot
+	// writer of the volume writes the snapshot intent record.
+	GCSnapshotReclaim bool
 
 	// GCInterval controls how often the GC sweeper goroutine runs a sweep
 	// (default DefaultGCInterval). <= 0 disables the periodic sweep, but
@@ -573,28 +578,23 @@ type VB struct {
 	// queue depth as seen from here.
 	readsInFlight atomic.Int64
 
-	// gcSnapshotSafe/gcSnapshotChecked cache ensureGCSnapshotSafe's result:
-	// whether any snapshot already references this volume. Cached for the
-	// process lifetime once checked; an error leaves gcSnapshotChecked false
-	// so the next sweep retries instead of caching a transient failure.
-	gcSnapshotSafe    atomic.Bool
-	gcSnapshotChecked atomic.Bool
+	// gcPins holds the chunk references this volume's snapshots name, built
+	// by refreshGCPins and guarded by gcPinsMu. A sweep never deletes a
+	// pinned chunk.
+	gcPinsMu sync.Mutex
+	gcPins   gcPinSet
 
-	// gcMarkerBaseline is the volume's snapshot marker as it read at the
-	// moment gcSnapshotChecked was set, and gcMarkerMu guards it. Every sweep
-	// re-reads the marker and compares: a difference means some process
-	// snapshotted this volume since the ancestry scan, which the cached
-	// gcSnapshotSafe answer cannot see. Nil means the marker was absent, which
-	// is distinct from present-but-empty.
-	gcMarkerMu       sync.Mutex
-	gcMarkerBaseline []byte
+	// gcPinsStale makes the next sweep rebuild gcPins. Set when this VB takes
+	// a snapshot and when a sweep sees the volume marker move.
+	gcPinsStale atomic.Bool
 
-	// gcLatchedOff is set permanently, never cleared, the moment this VB
-	// instance does something that invalidates GC's invariants:
-	// CreateSnapshot (closes the in-process snapshot-ancestry hazard) or
-	// Reset (re-issues ObjectID 0, violating the "chunk IDs are never
-	// reused" invariant GC's refcount/floor reasoning relies on). Checked
-	// by ensureGCSnapshotSafe.
+	// snapshotMu serialises CreateSnapshot on this VB, so two calls for one
+	// snapshot ID cannot freeze two different maps.
+	snapshotMu sync.Mutex
+
+	// gcLatchedOff is set permanently, never cleared, by Reset: it re-issues
+	// ObjectID 0, which breaks the "chunk IDs are never reused" rule that
+	// GC's refcount and floor depend on.
 	gcLatchedOff atomic.Bool
 
 	// engineHeld is set by New once it records the volume open, and cleared by
@@ -1474,6 +1474,7 @@ func newVB(config *VB, btype string, backendConfig any) (vb *VB, err error) {
 		WALSyncInterval:     config.WALSyncInterval,
 		ChunkUploadInterval: config.ChunkUploadInterval,
 		GCEnabled:           config.GCEnabled,
+		GCSnapshotReclaim:   config.GCSnapshotReclaim,
 		LeaseEpoch:          config.LeaseEpoch,
 		QualifiedChunks:     config.QualifiedChunks,
 		LaunchChunkIDs:      config.LaunchChunkIDs,
@@ -4698,168 +4699,6 @@ func (vb *VB) ensureGCFloor(ctx context.Context) uint64 {
 	return floor
 }
 
-// snapPrefix is the top-level key prefix every CreateSnapshot writes a
-// snapshot's checkpoint and config.json under, and the same prefix
-// spinifex's DescribeSnapshots scans with a bucket-wide ListObjectsV2.
-const snapPrefix = "snap-"
-
-// ensureGCSnapshotSafe reports whether chunk GC may run against this volume:
-// safe only if no existing snapshot references it (scanForOwnSnapshots).
-// Cached for the process lifetime once a scan completes, safe or not — the
-// guard never loosens once a snapshot exists. A scan error is not cached.
-//
-// Only answers for snapshots that existed at scan time. Snapshots created
-// afterwards, including by another process, are caught per sweep by
-// gcSnapshotMarkerMoved.
-func (vb *VB) ensureGCSnapshotSafe(ctx context.Context) bool {
-	if vb.gcLatchedOff.Load() {
-		return false
-	}
-	if vb.gcSnapshotChecked.Load() {
-		return vb.gcSnapshotSafe.Load()
-	}
-
-	// Read the marker BEFORE the scan, never after. A snapshot landing
-	// between the two reads is then either visible to the scan or a marker
-	// change against this baseline; taking the baseline afterwards would let
-	// that snapshot fall through both checks.
-	baseline, markerErr := vb.readSnapshotMarker(ctx)
-	if markerErr != nil {
-		vb.logger().Warn("chunk GC: snapshot-marker baseline read failed, sweep skipped this round", "err", markerErr)
-		return false
-	}
-
-	safe, err := vb.scanForOwnSnapshots(ctx)
-	if err != nil {
-		vb.logger().Warn("chunk GC: snapshot-ancestry scan failed, sweep skipped this round", "err", err)
-		return false
-	}
-
-	vb.gcMarkerMu.Lock()
-	vb.gcMarkerBaseline = baseline
-	vb.gcMarkerMu.Unlock()
-
-	vb.gcSnapshotSafe.Store(safe)
-	vb.gcSnapshotChecked.Store(true)
-	if !safe {
-		vb.logger().Warn("chunk GC: disabled, an existing snapshot references this volume", "volume", vb.VolumeName)
-	}
-	return safe
-}
-
-// scanForOwnSnapshots answers "does any existing snapshot reference this
-// volume" by listing every "snap-" prefix in the backend and comparing each
-// candidate's config.json SourceVolumeName — snapshot IDs carry no derivable
-// relationship to the source volume name, so this can't be a bounded
-// per-volume listing. Cost is O(total snapshots in the deployment); run at
-// most once per VB lifetime, only when GCEnabled.
-func (vb *VB) scanForOwnSnapshots(ctx context.Context) (safe bool, err error) {
-	names, err := vb.Backend.ListPrefixesCtx(ctx, snapPrefix)
-	if err != nil {
-		return false, fmt.Errorf("list snapshot prefixes: %w", err)
-	}
-
-	for _, name := range names {
-		configData, readErr := vb.Backend.ReadFromCtx(ctx, name, types.FileTypeConfig, 0, 0, 0)
-		if readErr != nil {
-			if errors.Is(readErr, os.ErrNotExist) {
-				// Checkpoint written but config.json not yet landed (see
-				// CreateSnapshot's write order) or already deleted. Either
-				// way this is not a currently-valid, readable snapshot, and
-				// nothing else can treat it as one either.
-				continue
-			}
-			return false, fmt.Errorf("read %s/config.json: %w", name, readErr)
-		}
-
-		var probe struct {
-			SourceVolumeName string `json:"SourceVolumeName"`
-		}
-		if unmarshalErr := json.Unmarshal(StateBody(configData), &probe); unmarshalErr != nil {
-			// Malformed or foreign metadata this scan doesn't understand.
-			// Fail closed: "cannot rule out", not "not mine".
-			return false, fmt.Errorf("parse %s/config.json: %w", name, unmarshalErr)
-		}
-
-		if probe.SourceVolumeName == vb.VolumeName {
-			return false, nil
-		}
-	}
-
-	return true, nil
-}
-
-// snapshotMarker is the payload of a volume's snapshots.marker object: a
-// change token naming the most recent snapshot taken of that volume. Readers
-// compare the marshalled bytes for equality and never interpret the fields,
-// which exist so an operator inspecting the key can tell what moved it.
-type snapshotMarker struct {
-	SnapshotID string    `json:"SnapshotID"`
-	CreatedAt  time.Time `json:"CreatedAt"`
-}
-
-// writeSnapshotMarker publishes snapshotID as this volume's most recent
-// snapshot, under the volume's own prefix so a reader finds it with one GET
-// instead of a bucket-wide listing.
-//
-// Callers must write the marker BEFORE reading any state the snapshot will
-// freeze. That ordering is what makes the marker sound across processes: a
-// sweeper reads it only after its own live checkpoint is durable, so a
-// snapshot that froze an older map necessarily wrote the marker first and the
-// sweeper sees the change.
-func (vb *VB) writeSnapshotMarker(ctx context.Context, snapshotID string) error {
-	payload, err := json.Marshal(snapshotMarker{SnapshotID: snapshotID, CreatedAt: time.Now()})
-	if err != nil {
-		return fmt.Errorf("marshal snapshot marker: %w", err)
-	}
-
-	headers := []byte{}
-	if err := vb.Backend.WriteCtx(ctx, types.FileTypeSnapshotMarker, 0, &headers, &payload); err != nil {
-		return fmt.Errorf("write snapshot marker: %w", err)
-	}
-	return nil
-}
-
-// readSnapshotMarker returns the volume's raw snapshot-marker bytes, or nil
-// when no snapshot has ever been taken of it. Absence is a valid baseline
-// that a first snapshot moves; only a genuine read failure is an error.
-func (vb *VB) readSnapshotMarker(ctx context.Context) ([]byte, error) {
-	data, err := vb.Backend.ReadCtx(ctx, types.FileTypeSnapshotMarker, 0, 0, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return data, nil
-}
-
-// gcSnapshotMarkerMoved reports whether any process has snapshotted this
-// volume since ensureGCSnapshotSafe captured its baseline — the case the
-// cached ancestry answer and CreateSnapshot's in-process latch both miss.
-// Once moved, GC latches off permanently for this VB, matching the in-process
-// latch: a snapshot pins chunks for as long as it exists.
-//
-// A read failure returns true without latching, so the sweep is skipped and
-// the next one retries rather than treating a transient error as "no
-// snapshot".
-func (vb *VB) gcSnapshotMarkerMoved(ctx context.Context) bool {
-	current, err := vb.readSnapshotMarker(ctx)
-	if err != nil {
-		vb.logger().Warn("chunk GC: snapshot-marker read failed, sweep skipped this round", "err", err)
-		return true
-	}
-
-	vb.gcMarkerMu.Lock()
-	moved := !bytes.Equal(current, vb.gcMarkerBaseline)
-	vb.gcMarkerMu.Unlock()
-
-	if moved && vb.gcLatchedOff.CompareAndSwap(false, true) {
-		vb.logger().Warn("chunk GC: disabled permanently, another process snapshotted this volume", "volume", vb.VolumeName)
-	}
-	return moved
-}
-
 // chunkKeyPattern extracts the ObjectID from a chunk key of the form
 // "{volumeName}/chunks/chunk.%08d.bin" (see types.GetFilePath), independent
 // of volumeName's own content (volume names are operator-chosen and must
@@ -4898,7 +4737,7 @@ func parseChunkRef(key string) (types.ChunkRef, bool) {
 // chunk unreferenced since before the last close is otherwise
 // indistinguishable from one never minted, since parseBlockCheckpoint only
 // rebuilds gcRefcount from the live map. Scoped to this volume's own
-// prefix, unlike ensureGCSnapshotSafe's bucket-wide scan.
+// prefix, unlike gcSnapshotPins's bucket-wide listing.
 //
 // Assumes gcRefcount's initial population runs once, before the first
 // sweep; a later rebuild would wipe the zero-entries this adds.
@@ -4936,11 +4775,13 @@ func (vb *VB) sweepChunks(ctx context.Context) {
 	if !vb.GCEnabled {
 		return
 	}
-	if !vb.ensureGCSnapshotSafe(ctx) {
-		// Info rather than Debug because this is the silent-forever case: after
-		// the first scan ensureGCSnapshotSafe answers from its cache and logs
-		// nothing, so a volume GC has declined to touch would otherwise look
-		// exactly like a volume GC never visited.
+	pins, ok := vb.gcSnapshotPins(ctx)
+	if ok && pins.own > 0 && !vb.GCSnapshotReclaim && vb.gcLatchedOff.CompareAndSwap(false, true) {
+		vb.logger().Warn("chunk GC: disabled, an existing snapshot references this volume", "volume", vb.VolumeName)
+	}
+	if !ok || vb.gcLatchedOff.Load() {
+		// Info rather than Debug: a latched volume logs nothing else, so it
+		// would otherwise look exactly like a volume GC never visited.
 		vb.logger().Info("chunk GC: sweep skipped, snapshot-safety check declined", "volume", vb.VolumeName)
 		return
 	}
@@ -4966,6 +4807,9 @@ func (vb *VB) sweepChunks(ctx context.Context) {
 	var candidates []types.ChunkRef
 	for ref, refs := range vb.gcRefcount {
 		if refs != 0 {
+			continue
+		}
+		if _, pinned := pins.chunks[ref]; pinned {
 			continue
 		}
 		eligible := ref.Epoch == 0 && ref.ID >= floor && ref.ID < watermark
@@ -5003,7 +4847,7 @@ func (vb *VB) sweepChunks(ctx context.Context) {
 	// checkpoint must have written its marker before this read. A snapshot
 	// that froze the same or a newer map cannot reference these candidates at
 	// all, since a chunk absent from the live map never returns to it.
-	if vb.gcSnapshotMarkerMoved(ctx) {
+	if vb.gcSnapshotMarkerMoved(ctx, pins.marker) {
 		vb.logger().Info("chunk GC: sweep abandoned, another process snapshotted this volume",
 			"volume", vb.VolumeName, "candidates", len(candidates))
 		return
@@ -5018,7 +4862,7 @@ func (vb *VB) sweepChunks(ctx context.Context) {
 	// component whose job is deleting data. At DefaultGCInterval this costs
 	// twelve lines an hour per volume.
 	vb.logger().Info("chunk GC: sweep complete",
-		"volume", vb.VolumeName, "swept", swept, "candidates", len(candidates), "floor", floor, "watermark", watermark)
+		"volume", vb.VolumeName, "swept", swept, "candidates", len(candidates), "pinned", len(pins.chunks), "floor", floor, "watermark", watermark)
 }
 
 // deleteChunkObjects issues DeleteObject calls across a bounded worker pool
@@ -5233,7 +5077,15 @@ func (vb *VB) LoadLiveCheckpoint() error {
 }
 
 // LoadLiveCheckpointCtx is LoadLiveCheckpoint with a caller-supplied context.
+// It waits for a CreateSnapshot in progress, so a map loaded before that
+// snapshot's marker cannot replace the map it is about to freeze.
 func (vb *VB) LoadLiveCheckpointCtx(ctx context.Context) error {
+	vb.snapshotMu.Lock()
+	defer vb.snapshotMu.Unlock()
+	return vb.loadLiveCheckpointCtx(ctx)
+}
+
+func (vb *VB) loadLiveCheckpointCtx(ctx context.Context) error {
 	if vb.IsMapDelta() {
 		return vb.loadMapChainCtx(ctx)
 	}
