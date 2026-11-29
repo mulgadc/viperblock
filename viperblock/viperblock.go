@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"net"
@@ -1076,6 +1077,12 @@ type WALShard struct {
 	mu      sync.RWMutex
 	shardID int
 	owner   *ShardedWAL
+
+	// size is the shard file's length at its last record boundary, guarded
+	// by mu. rollbackErr is set once a torn append could not be truncated
+	// away; the shard then refuses every append and sync.
+	size        int64
+	rollbackErr atomic.Pointer[error]
 }
 
 // ShardedWAL splits the WAL into NumShards parallel files.
@@ -1114,6 +1121,86 @@ func (sw *ShardedWAL) create(name string) (*os.File, error) {
 		return sw.createFile(name)
 	}
 	return os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0600)
+}
+
+func (sw *ShardedWAL) truncate(f *os.File, size int64) error {
+	if sw.truncateFile != nil {
+		return sw.truncateFile(f, size)
+	}
+	return f.Truncate(size)
+}
+
+// mkdirDurable creates dir and any missing parents, then syncs dir and the
+// parent of every directory it created, so each new entry survives power loss.
+func (sw *ShardedWAL) mkdirDurable(dir string) error {
+	dir = filepath.Clean(dir)
+	var created []string
+	for d := dir; ; {
+		if _, err := os.Stat(d); err == nil {
+			break
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		created = append(created, d)
+		parent := filepath.Dir(d)
+		if parent == d {
+			break
+		}
+		d = parent
+	}
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		return err
+	}
+	for _, d := range slices.Concat([]string{dir}, created) {
+		if d != dir {
+			d = filepath.Dir(d)
+		}
+		if err := sw.syncDirEntry(d); err != nil {
+			return fmt.Errorf("sync WAL directory %s: %w", d, err)
+		}
+	}
+	return nil
+}
+
+func (sw *ShardedWAL) syncDirEntry(dir string) error {
+	if sw.syncDir != nil {
+		return sw.syncDir(dir)
+	}
+	return fsyncDir(dir)
+}
+
+// appendLocked appends one encoded record to shard, whose mu the caller
+// holds. A torn append is truncated back to the last record boundary; if
+// that fails, the shard refuses every later append and sync.
+func (sw *ShardedWAL) appendLocked(shard *WALShard, record []byte) error {
+	if failed := shard.rollbackErr.Load(); failed != nil {
+		return *failed
+	}
+	if shard.DB == nil {
+		return fmt.Errorf("sharded WAL shard %d is not open", shard.shardID)
+	}
+	n, err := sw.write(shard.DB, record)
+	if n > 0 {
+		shard.dirty.Store(true)
+	}
+	if err == nil && n == len(record) {
+		shard.size += int64(n)
+		return nil
+	}
+	if err == nil {
+		err = io.ErrShortWrite
+	}
+	if n == 0 {
+		return fmt.Errorf("append to sharded WAL shard %d: %w", shard.shardID, err)
+	}
+	if truncErr := sw.truncate(shard.DB, shard.size); truncErr != nil {
+		failed := fmt.Errorf("sharded WAL shard %d rollback to %d failed after append of %d/%d bytes: %w",
+			shard.shardID, shard.size, n, len(record), errors.Join(err, truncErr))
+		shard.rollbackErr.Store(&failed)
+		return failed
+	}
+	return fmt.Errorf("sharded WAL shard %d write failed (truncated to %d) after append of %d/%d bytes: %w",
+		shard.shardID, shard.size, n, len(record), err)
 }
 
 type VolumeConfig struct {
@@ -1213,9 +1300,8 @@ var ErrSnapshotVolumeMismatch = errors.New("viperblock: snapshot belongs to anot
 
 // ErrEncryptionMismatch is returned when the runtime master key and the
 // persisted VBState disagree on whether the volume is encrypted, when the
-// KeyFingerprint on disk does not match the loaded key, or when an encrypted
-// configuration is combined with UseShardedWAL (refused for the duration of
-// the single-file-WAL-only encryption scope).
+// KeyFingerprint on disk does not match the loaded key, or when the flag
+// and the key disagree.
 var ErrEncryptionMismatch = errors.New("viperblock: encryption configuration mismatch")
 
 // ErrIntegrity wraps every AEAD-open failure on the read paths (WAL replay,
@@ -1363,19 +1449,12 @@ func newVB(config *VB, btype string, backendConfig any) (vb *VB, err error) {
 		return nil, fmt.Errorf("volume name and size must be set")
 	}
 
-	// Encryption invariants: flag and key must agree, and sharded WAL is
-	// refused for encrypted volumes (plan §Scope discipline — only the
-	// single-file WAL is in scope; refusing here makes the unsupported combo
-	// a startup-time error instead of a silent fall-through to unencrypted
-	// writes via the sharded path).
+	// Encryption invariant: the flag and the key must agree.
 	if config.EncryptionEnabled && config.MasterKey == nil {
 		return nil, fmt.Errorf("%w: EncryptionEnabled=true requires MasterKey", ErrEncryptionMismatch)
 	}
 	if !config.EncryptionEnabled && config.MasterKey != nil {
 		return nil, fmt.Errorf("%w: MasterKey provided but EncryptionEnabled=false", ErrEncryptionMismatch)
-	}
-	if config.EncryptionEnabled && config.UseShardedWAL {
-		return nil, fmt.Errorf("%w: EncryptionEnabled is incompatible with UseShardedWAL", ErrEncryptionMismatch)
 	}
 
 	// log is this instance's logger: config.Logger if the caller supplied
@@ -1480,11 +1559,9 @@ func newVB(config *VB, btype string, backendConfig any) (vb *VB, err error) {
 	// Calculate initial cache size based on 30% of system memory
 	//initialCacheSize := calculateCacheSize(config.BlockSize, 30)
 
-	// Magic selection: encrypted volumes use VBCE chunks and VBWE single-file
-	// WAL records (AEAD-sealed, no CRC). Unencrypted volumes keep the legacy
-	// VBCH / VBWL formats unchanged. The sharded WAL keeps VBWL because the
-	// sharded path is refused at startup under encryption (see New
-	// validation); pre-existing unencrypted shards remain readable.
+	// Encrypted volumes use VBCE chunks and VBWE WAL records (AEAD-sealed, no
+	// CRC), in the single-file WAL and in every shard; unencrypted volumes keep
+	// VBCH and VBWL.
 	chunkMagic := [4]byte{'V', 'B', 'C', 'H'}
 	walMagic := [4]byte{'V', 'B', 'W', 'L'}
 	if config.EncryptionEnabled {
@@ -1539,8 +1616,8 @@ func newVB(config *VB, btype string, backendConfig any) (vb *VB, err error) {
 
 		Role: config.Role,
 
-		UseShardedWAL: false,
-		ShardedWAL:    NewShardedWAL(walBaseDir, [4]byte{'V', 'B', 'W', 'L'}),
+		UseShardedWAL: config.UseShardedWAL,
+		ShardedWAL:    NewShardedWAL(walBaseDir, walMagic),
 
 		chunkUploadTrigger: make(chan struct{}, 1),
 
@@ -1969,6 +2046,10 @@ func (s *WALShard) sync() error {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 
+	if failed := s.rollbackErr.Load(); failed != nil {
+		return *failed
+	}
+
 	if !s.dirty.Load() {
 		return nil
 	}
@@ -2118,51 +2199,130 @@ func (vb *VB) OpenShardedWAL() error {
 	}
 
 	walNum := sw.WallNum.Load()
-	header := vb.WALHeader()
-
+	files, sizes, err := vb.createShardGeneration(walNum)
+	if err != nil {
+		return err
+	}
 	for i := range NumShards {
 		shard := sw.Shards[i]
 		shard.mu.Lock()
-
-		filename := filepath.Join(sw.BaseDir,
-			types.GetShardedWALPath(vb.GetVolume(), walNum, i))
-
-		if err := os.MkdirAll(filepath.Dir(filename), 0750); err != nil {
-			shard.mu.Unlock()
-			return fmt.Errorf("failed to create shard directory %d: %w", i, err)
-		}
-
-		file, err := sw.create(filename)
-		if err != nil {
-			shard.mu.Unlock()
-			// Close any shards we already opened
-			for j := range i {
-				sw.Shards[j].mu.Lock()
-				if sw.Shards[j].DB != nil {
-					if cerr := sw.Shards[j].DB.Close(); cerr != nil {
-						vb.logger().Warn("failed to close shard during cleanup", "shard", j, "error", cerr)
-					}
-					sw.Shards[j].DB = nil
-				}
-				sw.Shards[j].mu.Unlock()
-			}
-			return fmt.Errorf("failed to open shard %d: %w", i, err)
-		}
-
-		if _, err := sw.write(file, header); err != nil {
-			if cerr := file.Close(); cerr != nil {
-				vb.logger().Warn("failed to close shard file during cleanup", "shard", i, "error", cerr)
-			}
-			shard.mu.Unlock()
-			return fmt.Errorf("failed to write header for shard %d: %w", i, err)
-		}
-
-		shard.DB = file
+		shard.DB, shard.size = files[i], sizes[i]
+		shard.rollbackErr.Store(nil)
 		shard.mu.Unlock()
 	}
 
 	vb.logger().Debug("OpenShardedWAL complete", "walNum", walNum, "shards", NumShards)
 	return nil
+}
+
+// createShardGeneration creates and headers every shard file of generation
+// walNum and makes their names durable. On failure it closes what it opened
+// and removes the files it created, and returns no file.
+func (vb *VB) createShardGeneration(walNum uint64) (files [NumShards]*os.File, sizes [NumShards]int64, err error) {
+	sw := vb.ShardedWAL
+	header := vb.WALHeader()
+	path := func(i int) string {
+		return filepath.Join(sw.BaseDir, types.GetShardedWALPath(vb.GetVolume(), walNum, i))
+	}
+	var created [NumShards]bool
+	defer func() {
+		if err == nil {
+			return
+		}
+		for i, f := range files {
+			if f == nil {
+				continue
+			}
+			if cerr := f.Close(); cerr != nil {
+				vb.logger().Warn("failed to close shard file during cleanup", "shard", i, "error", cerr)
+			}
+			if created[i] {
+				if rerr := os.Remove(path(i)); rerr != nil {
+					vb.logger().Warn("failed to remove shard file during cleanup", "shard", i, "error", rerr)
+				}
+			}
+		}
+		files = [NumShards]*os.File{}
+	}()
+
+	dir := filepath.Dir(path(0))
+	if err = sw.mkdirDurable(dir); err != nil {
+		return files, sizes, fmt.Errorf("create shard directory: %w", err)
+	}
+	for i := range NumShards {
+		_, statErr := os.Stat(path(i))
+		created[i] = errors.Is(statErr, fs.ErrNotExist)
+		f, oerr := sw.create(path(i))
+		if oerr != nil {
+			return files, sizes, fmt.Errorf("failed to open shard %d: %w", i, oerr)
+		}
+		files[i] = f
+		n, werr := sw.write(f, header)
+		if werr == nil && n != len(header) {
+			werr = io.ErrShortWrite
+		}
+		if werr != nil {
+			return files, sizes, fmt.Errorf("failed to write header for shard %d: %w", i, werr)
+		}
+		info, serr := f.Stat()
+		if serr != nil {
+			return files, sizes, fmt.Errorf("stat shard %d: %w", i, serr)
+		}
+		sizes[i] = info.Size()
+	}
+	if err = sw.syncDirEntry(dir); err != nil {
+		return files, sizes, fmt.Errorf("sync shard directory: %w", err)
+	}
+	return files, sizes, nil
+}
+
+// rotateShardedWAL makes the current generation durable, builds the next one
+// in full, and only then swaps it in. It holds flushMu so no flush sits
+// between its shard appends and its hand-off to PendingBackendWrites. On any
+// failure the current generation stays installed and nothing advances.
+func (vb *VB) rotateShardedWAL() (uint64, error) {
+	vb.flushMu.Lock()
+	defer vb.flushMu.Unlock()
+
+	sw := vb.ShardedWAL
+	for i := range NumShards {
+		sw.Shards[i].mu.Lock()
+	}
+	defer func() {
+		for i := range NumShards {
+			sw.Shards[i].mu.Unlock()
+		}
+	}()
+
+	for i := range NumShards {
+		shard := sw.Shards[i]
+		if failed := shard.rollbackErr.Load(); failed != nil {
+			return 0, *failed
+		}
+		if shard.DB == nil {
+			return 0, fmt.Errorf("sharded WAL shard %d is not open", i)
+		}
+		if err := sw.sync(shard.DB); err != nil {
+			shard.dirty.Store(true)
+			return 0, fmt.Errorf("sync sharded WAL shard %d before rotation: %w", i, err)
+		}
+	}
+
+	current := sw.WallNum.Load()
+	files, sizes, err := vb.createShardGeneration(current + 1)
+	if err != nil {
+		return 0, err
+	}
+	for i := range NumShards {
+		shard := sw.Shards[i]
+		if err := shard.DB.Close(); err != nil {
+			vb.logger().Warn("failed to close shard WAL", "shard", i, "error", err)
+		}
+		shard.DB, shard.size = files[i], sizes[i]
+		shard.dirty.Store(false)
+	}
+	sw.WallNum.Store(current + 1)
+	return current, nil
 }
 
 func (vb *VB) WriteAt(offset uint64, data []byte) error {
@@ -3192,38 +3352,16 @@ func (vb *VB) writeEncodedWAL(record []byte) error {
 
 // WriteShardedWAL writes a block to the appropriate shard based on block number.
 // Only the target shard's mutex is acquired, so writes to different shards
-// have zero lock contention.
+// have zero lock contention. The record is the single-file WAL record, sealed
+// on an encrypted volume.
 func (vb *VB) WriteShardedWAL(block Block) error {
 	sw := vb.ShardedWAL
-	shardIdx := block.Block & ShardMask
-	shard := sw.Shards[shardIdx]
-
-	// Pre-allocate record buffer (28 byte header + data)
-	recordSize := 28 + len(block.Data)
-	record := make([]byte, recordSize)
-
-	// Format: [seq_number, uint64][block_number, uint64][block_length, uint64][checksum, uint32][block_data, []byte]
-	binary.BigEndian.PutUint64(record[0:8], block.SeqNum)
-	binary.BigEndian.PutUint64(record[8:16], block.Block)
-	binary.BigEndian.PutUint64(record[16:24], block.Len)
-
-	checksum := crc32.ChecksumIEEE(record[0:24])
-	checksum = crc32.Update(checksum, crc32.IEEETable, block.Data)
-	binary.BigEndian.PutUint32(record[24:28], checksum)
-
-	copy(record[28:], block.Data)
+	shard := sw.Shards[block.Block&ShardMask]
+	record := vb.appendWALRecord(nil, block)
 
 	shard.mu.Lock()
-	n, err := sw.write(shard.DB, record)
-	shard.dirty.Store(true)
-	shard.mu.Unlock()
-
-	if n != recordSize {
-		vb.logger().Error("ERROR WRITING BLOCK TO SHARDED WAL: incomplete write", "shard", shardIdx, "n", n, "expected", recordSize)
-		return fmt.Errorf("incomplete write to sharded WAL shard %d: wrote %d of %d bytes", shardIdx, n, recordSize)
-	}
-
-	return err
+	defer shard.mu.Unlock()
+	return sw.appendLocked(shard, record)
 }
 
 func (vb *VB) ReadWAL() (err error) {
@@ -3543,8 +3681,6 @@ func (vb *VB) WriteShardedWALToChunkCtx(ctx context.Context, force bool) error {
 		return nil
 	}
 
-	currentWALNum := sw.WallNum.Load()
-
 	// Check total size across all shards
 	if !force {
 		var totalSize int64
@@ -3564,64 +3700,9 @@ func (vb *VB) WriteShardedWALToChunkCtx(ctx context.Context, force bool) error {
 		}
 	}
 
-	// Lock all shards, sync, close, and open next generation
-	for i := range NumShards {
-		sw.Shards[i].mu.Lock()
-	}
-
-	// Sync and close all current shard files
-	for i := range NumShards {
-		shard := sw.Shards[i]
-		if shard.DB != nil {
-			if err := sw.sync(shard.DB); err != nil {
-				vb.logger().Warn("failed to sync shard WAL", "shard", i, "error", err)
-			}
-			if err := shard.DB.Close(); err != nil {
-				vb.logger().Warn("failed to close shard WAL", "shard", i, "error", err)
-			}
-			shard.DB = nil
-		}
-	}
-
-	// Open next generation of shard files
-	nextWalNum := sw.WallNum.Add(1)
-	header := vb.WALHeader()
-
-	for i := range NumShards {
-		shard := sw.Shards[i]
-		filename := filepath.Join(sw.BaseDir,
-			types.GetShardedWALPath(vb.GetVolume(), nextWalNum, i))
-
-		if err := os.MkdirAll(filepath.Dir(filename), 0750); err != nil {
-			for j := range NumShards {
-				sw.Shards[j].mu.Unlock()
-			}
-			return fmt.Errorf("failed to create next shard directory %d: %w", i, err)
-		}
-
-		file, err := sw.create(filename)
-		if err != nil {
-			// Unlock all shards before returning
-			for j := range NumShards {
-				sw.Shards[j].mu.Unlock()
-			}
-			return fmt.Errorf("failed to open next shard %d: %w", i, err)
-		}
-		if _, err := sw.write(file, header); err != nil {
-			if cerr := file.Close(); cerr != nil {
-				vb.logger().Warn("failed to close shard file during cleanup", "shard", i, "error", cerr)
-			}
-			for j := range NumShards {
-				sw.Shards[j].mu.Unlock()
-			}
-			return fmt.Errorf("failed to write header for next shard %d: %w", i, err)
-		}
-		shard.DB = file
-	}
-
-	// Unlock all shards — new writes proceed to next generation
-	for i := range NumShards {
-		sw.Shards[i].mu.Unlock()
+	currentWALNum, err := vb.rotateShardedWAL()
+	if err != nil {
+		return err
 	}
 
 	if err := vb.consolidateShardedWALGeneration(ctx, currentWALNum); err != nil {
@@ -3681,34 +3762,10 @@ func (vb *VB) consolidateShardedWALGeneration(ctx context.Context, walNum uint64
 				return
 			}
 
-			var blocks []Block
-			recordSize := 28 + int(vb.BlockSize)
-			for {
-				data := make([]byte, recordSize)
-				if _, err := io.ReadFull(file, data); err != nil {
-					if err == io.EOF {
-						break
-					}
-					results[shardID].err = fmt.Errorf("%w: read record in shard %d: %w", ErrIntegrity, shardID, err)
-					return
-				}
-
-				// Validate checksum
-				checksum := binary.BigEndian.Uint32(data[24:28])
-				computed := crc32.ChecksumIEEE(data[:24])
-				computed = crc32.Update(computed, crc32.IEEETable, data[28:])
-				if computed != checksum {
-					vb.logger().Error("checksum mismatch in sharded WAL", "shard", shardID)
-					results[shardID].err = fmt.Errorf("%w: checksum mismatch in shard %d", ErrIntegrity, shardID)
-					return
-				}
-
-				blocks = append(blocks, Block{
-					SeqNum: binary.BigEndian.Uint64(data[:8]),
-					Block:  binary.BigEndian.Uint64(data[8:16]),
-					Len:    binary.BigEndian.Uint64(data[16:24]),
-					Data:   data[28:],
-				})
+			blocks, _, err := vb.readWALRecoveryRecords(file, filename)
+			if err != nil {
+				results[shardID].err = fmt.Errorf("shard %d: %w", shardID, err)
+				return
 			}
 			results[shardID].blocks = blocks
 		}(i)
@@ -6117,7 +6174,7 @@ func (vb *VB) persistStateLocal(highWater uint64) ([]byte, uint64, error) {
 		BlockToObjectWALNum: vb.BlockToObjectWAL.WallNum.Load(),
 		Version:             vb.Version,
 		VolumeConfig:        vb.VolumeConfig,
-		ShardedWAL:          vb.UseShardedWAL,
+		ShardedWAL:          vb.UseShardedWAL && !vb.EncryptionEnabled,
 		SnapshotID:          vb.SnapshotID,
 		SourceVolumeName:    vb.SourceVolumeName,
 		EncryptionEnabled:   vb.EncryptionEnabled,
@@ -6407,8 +6464,10 @@ func (vb *VB) loadStateCtx(ctx context.Context, loadCheckpoint bool) error {
 	vb.WAL.WallNum.Store(state.WALNum)
 	vb.BlockToObjectWAL.WallNum.Store(state.BlockToObjectWALNum)
 
-	// Restore sharded WAL state
-	if state.ShardedWAL {
+	// Restore the sharded WAL choice of an unencrypted volume. An encrypted
+	// volume never persists it, so a build without sealed shards cannot
+	// reopen one with the sharded WAL and write plaintext records.
+	if state.ShardedWAL && !vb.EncryptionEnabled {
 		vb.UseShardedWAL = true
 		if vb.ShardedWAL == nil {
 			vb.ShardedWAL = NewShardedWAL(vb.WAL.BaseDir, vb.WAL.WALMagic)

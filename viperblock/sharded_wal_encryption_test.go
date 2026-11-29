@@ -2,6 +2,7 @@ package viperblock
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -372,4 +373,176 @@ func assertNoPlaintext(t *testing.T, root string) {
 		assert.False(t, bytes.Contains(raw, sentinel), "plaintext guest data in %s", path)
 		return nil
 	}))
+}
+
+// TestEncryptedShardedWAL_RoundTrip: sealed shard records drain into chunks
+// that read back, and no file holds the plaintext.
+func TestEncryptedShardedWAL_RoundTrip(t *testing.T) {
+	e, vb := newShardEnv(t, testKey(t, 0x5a))
+	for b := range uint64(40) {
+		writeBlock(t, vb, b, sentinelBlock(byte(b)))
+	}
+	require.NoError(t, vb.Flush())
+	assertNoPlaintext(t, e.root)
+	require.NoError(t, vb.WriteShardedWALToChunk(true))
+	for b := range uint64(40) {
+		requireBlock(t, vb, b, sentinelBlock(byte(b)))
+	}
+	assertNoPlaintext(t, e.root)
+
+	crash(vb)
+	vb = e.reopen(t, true)
+	for b := range uint64(40) {
+		requireBlock(t, vb, b, sentinelBlock(byte(b)))
+	}
+}
+
+// TestEncryptedShardedWAL_TamperFailsClosed: one flipped ciphertext byte in a
+// shard fails the drain and the replay with ErrIntegrity, and the file stays.
+func TestEncryptedShardedWAL_TamperFailsClosed(t *testing.T) {
+	e, vb := newShardEnv(t, testKey(t, 0x5a))
+	writeBlock(t, vb, 0, sentinelBlock(0))
+	writeBlock(t, vb, 16, sentinelBlock(16))
+	require.NoError(t, vb.Flush())
+
+	path := filepath.Join(vb.ShardedWAL.BaseDir, types.GetShardedWALPath(vb.GetVolume(), vb.ShardedWAL.WallNum.Load(), 0))
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	raw[vb.WALHeaderSize()+40+int(vb.BlockSize)+24+10] ^= 0x01 // second record's ciphertext
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+
+	_, _, err = vb.readWALFileForRecovery(path)
+	require.ErrorIs(t, err, ErrIntegrity)
+	require.ErrorIs(t, vb.WriteShardedWALToChunk(true), ErrIntegrity)
+	crash(vb)
+
+	fresh := e.newVB(t, false)
+	require.NoError(t, fresh.LoadState())
+	require.NoError(t, fresh.LoadLiveCheckpoint())
+	require.ErrorIs(t, fresh.RecoverLocalWALs(), ErrIntegrity)
+	_, err = os.Stat(path)
+	require.NoError(t, err, "a shard that fails integrity must be kept")
+}
+
+// TestEncryptedShardedWAL_NoncesUnique: concurrent writers through WriteAt
+// spread over every shard never seal two records under one nonce.
+func TestEncryptedShardedWAL_NoncesUnique(t *testing.T) {
+	_, vb := newShardEnv(t, testKey(t, 0x5a))
+	done := make(chan error, 16)
+	for w := range 16 {
+		go func() {
+			var err error
+			for i := range 32 {
+				block := uint64(w*32 + i)
+				if err = vb.WriteAt(block*uint64(vb.BlockSize), sentinelBlock(byte(block))); err != nil {
+					break
+				}
+				if i%8 == 7 {
+					if err = vb.Flush(); err != nil {
+						break
+					}
+				}
+			}
+			done <- err
+		}()
+	}
+	for range 16 {
+		require.NoError(t, <-done)
+	}
+	require.NoError(t, vb.Flush())
+
+	seen := map[[12]byte]string{}
+	walNum := vb.ShardedWAL.WallNum.Load()
+	for shard := range NumShards {
+		path := filepath.Join(vb.ShardedWAL.BaseDir, types.GetShardedWALPath(vb.GetVolume(), walNum, shard))
+		blocks, _, err := vb.readWALFileForRecovery(path)
+		require.NoError(t, err)
+		for _, b := range blocks {
+			n := makeNonce(b.SeqNum, vb.VolumeUUID, DomainWAL)
+			at := fmt.Sprintf("shard %d block %d", shard, b.Block)
+			require.NotContains(t, seen, n, "nonce reused by %s and %s", seen[n], at)
+			seen[n] = at
+		}
+	}
+	require.Len(t, seen, 16*32)
+}
+
+// TestEncryptedShardedWAL_SwitchModes: live WAL data from one mode replays
+// when the volume reopens in the other.
+func TestEncryptedShardedWAL_SwitchModes(t *testing.T) {
+	for _, from := range []bool{true, false} {
+		t.Run(fmt.Sprintf("from_sharded=%v", from), func(t *testing.T) {
+			e, vb := newShardEnv(t, testKey(t, 0x5a))
+			if !from {
+				crash(vb)
+				vb = e.reopen(t, false)
+			}
+			for b := range uint64(20) {
+				writeBlock(t, vb, b, sentinelBlock(byte(b)))
+			}
+			require.NoError(t, vb.Flush())
+			crash(vb)
+
+			vb = e.reopen(t, !from)
+			assert.Equal(t, !from, vb.UseShardedWAL)
+			writeBlock(t, vb, 20, sentinelBlock(20))
+			require.NoError(t, vb.Flush())
+			crash(vb)
+
+			vb = e.reopen(t, from)
+			for b := range uint64(21) {
+				requireBlock(t, vb, b, sentinelBlock(byte(b)))
+			}
+		})
+	}
+}
+
+// TestShardedWAL_FlushFailsWhenTheCoveringSyncFails: the plugin answers a guest
+// FLUSH and a FUA write with Flush, so Flush must fail when the shard holding
+// the write cannot be synced, and succeed once it can.
+func TestShardedWAL_FlushFailsWhenTheCoveringSyncFails(t *testing.T) {
+	for name, key := range keyCases(t) {
+		t.Run(name, func(t *testing.T) {
+			_, vb := newShardEnv(t, key)
+			var fail atomic.Bool
+			fail.Store(true)
+			vb.ShardedWAL.syncFile = func(f *os.File) error {
+				if fail.Load() {
+					return errors.New("injected sync failure")
+				}
+				return f.Sync()
+			}
+			writeBlock(t, vb, 3, sentinelBlock(3))
+			require.Error(t, vb.Flush())
+			fail.Store(false)
+			require.NoError(t, vb.Flush())
+		})
+	}
+}
+
+// TestEncryptedShardedWAL_PersistedTrueIsCleared: a sealed state that says
+// ShardedWAL=true on an encrypted volume is ignored on load, and the next save
+// writes false.
+func TestEncryptedShardedWAL_PersistedTrueIsCleared(t *testing.T) {
+	e, vb := newShardEnv(t, testKey(t, 0x5a))
+	st, err := vb.ReadState()
+	require.NoError(t, err)
+	st.ShardedWAL = true
+	st.StateSeqNum = vb.nextStateSeqNum.Add(1)
+	js, err := json.Marshal(st)
+	require.NoError(t, err)
+	nonce := makeNonce(st.StateSeqNum, vb.VolumeUUID, DomainVBStateMeta)
+	sealed := sealMeta(vb.aead, js, makeMetaAAD(vb.volumeNameHash, "vbstate", st.StateSeqNum), nonce)
+	require.NoError(t, writeFileAtomic(filepath.Join(vb.BaseDir, types.GetFilePath(types.FileTypeConfig, 0, vb.GetVolume())), sealed, 0o600))
+	require.NoError(t, vb.pushStateToBackend(t.Context(), sealed))
+	crash(vb)
+
+	old := e.newVB(t, false)
+	require.NoError(t, old.LoadState())
+	assert.False(t, old.UseShardedWAL, "a persisted sharded flag must not reach an encrypted volume")
+	require.NoError(t, old.SaveState())
+
+	st, err = old.ReadState()
+	require.NoError(t, err)
+	assert.False(t, st.ShardedWAL, "the next save must clear the flag")
 }
