@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -149,7 +150,8 @@ func newChain(t *testing.T, reclaim bool) *chain {
 func runChainCase(t *testing.T, reclaim bool, set []string) (failures []string, reclaimed map[string]int) {
 	t.Helper()
 	c := newChain(t, reclaim)
-	for _, node := range set {
+	// Descendants go first, the order Spinifex's guards allow.
+	for _, node := range slices.Backward(set) {
 		require.NoError(t, os.RemoveAll(filepath.Join(c.mv.root, c.names[node])))
 	}
 	own := map[string][]uint64{"A": {0, 1}, "B": {1, 2}, "C": {2, 3}}
@@ -280,6 +282,9 @@ func TestSnapshotChainGC_DescendantSnapshotInFlightDuringSourceSweep(t *testing.
 
 			mvB := &mapVolume{root: mv.root, name: c.names["B"], size: mv.size, clock: mv.clock}
 			release, done := mvB.gatedSnapshot(t, c.names["S2"])
+			var releaseOnce sync.Once
+			releaseS2 := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(releaseS2)
 			before := c.chunkFiles(t, "A")
 			c.write(t, "A", 0)
 			c.write(t, "A", 1)
@@ -298,7 +303,7 @@ func TestSnapshotChainGC_DescendantSnapshotInFlightDuringSourceSweep(t *testing.
 			if reclaim {
 				require.Positive(t, swept, "with reclaim on, A reclaims its own garbage while the clone's snapshot is in flight")
 			}
-			close(release)
+			releaseS2()
 			require.NoError(t, <-done)
 
 			c.write(t, "A", 0)
