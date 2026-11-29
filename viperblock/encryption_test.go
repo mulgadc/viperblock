@@ -80,7 +80,7 @@ func TestNew_EncryptionInvariants(t *testing.T) {
 	})
 
 	t.Run("encryption with sharded WAL", func(t *testing.T) {
-		_, err := New(&VB{
+		vb, err := New(&VB{
 			VolumeName:        "vol-1",
 			VolumeSize:        4096,
 			BaseDir:           dir,
@@ -88,8 +88,8 @@ func TestNew_EncryptionInvariants(t *testing.T) {
 			EncryptionEnabled: true,
 			UseShardedWAL:     true,
 		}, "file", cfg)
-		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrEncryptionMismatch)
+		require.NoError(t, err)
+		assert.True(t, vb.UseShardedWAL)
 	})
 
 	t.Run("happy path", func(t *testing.T) {

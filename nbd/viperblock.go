@@ -333,9 +333,6 @@ func (p *ViperBlockPlugin) ConfigComplete() error {
 		return nbdkit.PluginError{Errmsg: fmt.Sprintf("Could not load encryption key: %v", err)}
 	}
 	loadedMasterKey = mkey
-	if use_shardwal && loadedMasterKey != nil {
-		return nbdkit.PluginError{Errmsg: "shardwal is incompatible with encryption: sharded WAL is not supported on encrypted volumes"}
-	}
 	return nil
 }
 

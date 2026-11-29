@@ -1615,3 +1615,103 @@ func TestGCSnapshotReclaimOffByDefaultAndParsed(t *testing.T) {
 	assert.False(t, gc_snapshot_reclaim)
 	assert.Error(t, p.Config("gc_snapshot_reclaim", "maybe"))
 }
+
+// TestConfigComplete_AcceptsShardWALWithEncryption: a master key and
+// shardwal=true start the plugin; devprod-stress-2-7a failed every launch here.
+func TestConfigComplete_AcceptsShardWALWithEncryption(t *testing.T) {
+	resetPluginConfigState()
+	defer resetPluginConfigState()
+	defer func() { use_shardwal = false }()
+
+	keyFile := filepath.Join(t.TempDir(), "master.key")
+	require.NoError(t, os.WriteFile(keyFile, bytes.Repeat([]byte{0x5a}, 32), 0o600))
+
+	p := &ViperBlockPlugin{}
+	require.NoError(t, p.Config("encryption_key_file", keyFile))
+	require.NoError(t, p.Config("shardwal", "true"))
+	size = 1
+	volume = "vol-1"
+	bucket = "bucket-1"
+	region = "region-1"
+	access_key = "argv-access-key"
+	secret_key = "argv-secret-key"
+	base_dir = "/data"
+	host = "localhost:9000"
+
+	require.NoError(t, p.ConfigComplete())
+	assert.NotNil(t, loadedMasterKey)
+	assert.True(t, use_shardwal)
+}
+
+// TestShardedEncryptedFlushReportsAFailedShard: on an encrypted volume with the
+// sharded WAL, a guest FLUSH fails while the shard holding its write cannot
+// take it, and succeeds once it can. The plugin has no can_fua, so nbdkit
+// answers a FUA write with PWrite then Flush, which this sequence covers.
+func TestShardedEncryptedFlushReportsAFailedShard(t *testing.T) {
+	raw := bytes.Repeat([]byte{0x67}, masterkey.MasterKeySize)
+	aead, err := masterkey.NewAEAD(raw)
+	require.NoError(t, err)
+	vb := newWriteBufferVolume(t, t.TempDir(), 1, &masterkey.Key{AEAD: aead, Fingerprint: masterkey.Fingerprint(raw)})
+	t.Cleanup(vb.Detach)
+	require.NoError(t, vb.InitMapDeltaCtx(context.Background(), true))
+	require.NoError(t, vb.SaveState())
+	vb.UseShardedWAL = true
+	vb.ShardedWAL = viperblock.NewShardedWAL(vb.WAL.BaseDir, vb.WAL.WALMagic)
+	vb.ShardedWAL.WallNum.Store(vb.WAL.WallNum.Add(1))
+	require.NoError(t, vb.OpenShardedWAL())
+	conn := &ViperBlockConnection{vb: vb}
+
+	shard := vb.ShardedWAL.Shards[0]
+	good := shard.DB
+	closed, err := os.OpenFile(good.Name(), os.O_WRONLY|os.O_APPEND, 0)
+	require.NoError(t, err)
+	require.NoError(t, closed.Close())
+
+	data := bytes.Repeat([]byte{0x71}, 4096)
+	require.NoError(t, conn.PWrite(data, 0, 0))
+	shard.DB = closed
+	require.Error(t, conn.Flush(0), "FLUSH must fail while its shard cannot take the write")
+
+	shard.DB = good
+	require.NoError(t, conn.Flush(0))
+	got, err := vb.ReadAt(0, 4096)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+}
+
+// TestShardedEncryptedFlushReportsAFailedSync: the append lands but the
+// covering fsync fails (fsync on a pipe returns EINVAL), so a guest FLUSH and
+// the write-then-flush pair nbdkit uses for FUA fail; both succeed once the
+// shard can sync again.
+func TestShardedEncryptedFlushReportsAFailedSync(t *testing.T) {
+	raw := bytes.Repeat([]byte{0x67}, masterkey.MasterKeySize)
+	aead, err := masterkey.NewAEAD(raw)
+	require.NoError(t, err)
+	vb := newWriteBufferVolume(t, t.TempDir(), 1, &masterkey.Key{AEAD: aead, Fingerprint: masterkey.Fingerprint(raw)})
+	t.Cleanup(vb.Detach)
+	require.NoError(t, vb.InitMapDeltaCtx(context.Background(), true))
+	require.NoError(t, vb.SaveState())
+	vb.UseShardedWAL = true
+	vb.ShardedWAL = viperblock.NewShardedWAL(vb.WAL.BaseDir, vb.WAL.WALMagic)
+	vb.ShardedWAL.WallNum.Store(vb.WAL.WallNum.Add(1))
+	require.NoError(t, vb.OpenShardedWAL())
+	conn := &ViperBlockConnection{vb: vb}
+
+	shard := vb.ShardedWAL.Shards[0]
+	good := shard.DB
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
+	go func() { _, _ = io.Copy(io.Discard, r) }()
+	shard.DB = w
+
+	data := bytes.Repeat([]byte{0x71}, 4096)
+	require.NoError(t, conn.PWrite(data, 0, 0))
+	require.Error(t, conn.Flush(0), "FLUSH must fail while its covering sync fails")
+	require.NoError(t, conn.PWrite(data, 4096*16, 0))
+	require.Error(t, conn.Flush(0), "a FUA write must fail while its covering sync fails")
+
+	shard.DB = good
+	require.NoError(t, conn.PWrite(data, 4096*32, 0))
+	require.NoError(t, conn.Flush(0), "FLUSH must succeed once the shard syncs")
+}

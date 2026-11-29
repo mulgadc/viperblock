@@ -180,9 +180,19 @@ func BenchmarkFlush_Concurrent(b *testing.B) {
 	silenceVBLogs()
 	data := make([]byte, 4096)
 	rand.Read(data)
-	for _, sharded := range []bool{false, true} {
-		b.Run(fmt.Sprintf("sharded=%v", sharded), func(b *testing.B) {
-			vb := setupBenchVB(b, sharded)
+	for _, arm := range []struct{ sharded, enc bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		sharded := arm.sharded
+		name := fmt.Sprintf("sharded=%v", sharded)
+		if arm.enc {
+			name = "enc/" + name
+		}
+		b.Run(name, func(b *testing.B) {
+			var vb *VB
+			if arm.enc {
+				vb = benchWALVB(b, sharded, true)
+			} else {
+				vb = setupBenchVB(b, sharded)
+			}
 			var next atomic.Uint64
 			b.SetParallelism(1)
 			b.ResetTimer()
