@@ -85,7 +85,12 @@ func TestShardedFlushOfThreeShardsSyncsEachOnce(t *testing.T) {
 	assert.Empty(t, vb.Writes.Blocks)
 	vb.Writes.mu.RUnlock()
 	for _, b := range blocks {
-		requireBlock(t, vb, b, sentinelBlock(byte(b)))
+		shard := vb.ShardedWAL.Shards[b&ShardMask]
+		records, _, err := vb.readWALFileForRecovery(shard.DB.Name())
+		require.NoError(t, err, "shard %d", b&ShardMask)
+		require.Len(t, records, 1, "shard %d", b&ShardMask)
+		assert.Equal(t, b, records[0].Block)
+		assert.True(t, bytes.Equal(sentinelBlock(byte(b)), records[0].Data), "shard %d record bytes", b&ShardMask)
 	}
 }
 
@@ -100,20 +105,24 @@ func TestShardedFlushReportsACleanPoisonedShard(t *testing.T) {
 	require.NoError(t, vb.flushWrites())
 	require.True(t, shard.dirty.Load())
 
+	// The torn append goes straight to the shard, so no buffered block
+	// retries it and the next flush reaches the sync phase.
 	shortOnce(sw)
+	injected := errors.New("injected truncate failure")
 	synced := make(chan error, 1)
 	sw.truncateFile = func(*os.File, int64) error {
 		go func() { synced <- shard.sync() }()
 		assert.Eventually(t, func() bool { return !shard.dirty.Load() }, 5*time.Second, time.Millisecond)
-		return errors.New("injected truncate failure")
+		return injected
 	}
-	writeBlock(t, vb, 16, sentinelBlock(16))
-	require.Error(t, vb.Flush())
+	require.Error(t, vb.WriteShardedWAL(Block{SeqNum: 1 << 40, Block: 16, Len: uint64(vb.BlockSize), Data: sentinelBlock(16)}))
 	require.NoError(t, <-synced)
 	sw.truncateFile = nil
 	require.False(t, shard.dirty.Load(), "the racing sync left the shard clean")
 	require.NotNil(t, shard.rollbackErr.Load())
 
 	writeBlock(t, vb, 1, sentinelBlock(1))
-	require.Error(t, vb.Flush(), "a clean shard with a failed rollback must fail the flush")
+	err := vb.Flush()
+	require.ErrorIs(t, err, injected, "a clean shard with a failed rollback must fail the flush's sync")
+	assert.Contains(t, err.Error(), "sharded WAL sync, shard 0")
 }

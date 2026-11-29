@@ -302,7 +302,7 @@ The sharded WAL reduces write contention by splitting the WAL into 16 independen
 | Shard routing | `blockNum & 0xF` (bitwise AND with mask) |
 | Lock granularity | Per-shard mutex (zero contention between shards) |
 | Dirty tracking | Per-shard dirty flag for selective `fsync`; a flush skips a shard that is clean, has no sync in flight and no failed rollback |
-| Flush scheduling | Shard groups append and dirty shards sync in parallel; the last of each runs on the caller, so a one-shard flush starts no goroutine |
+| Flush scheduling | Shard groups append in parallel and the kept shards sync in parallel; the last of each runs on the caller. A flush with one shard group starts no append goroutine; one with at most one kept shard starts no sync goroutine |
 | File path | `{volume}/wal/chunks/wal.{walNum:08d}.shard_{shardID:02d}.bin` |
 
 During consolidation, `WriteShardedWALToChunk()` reads all 16 shards, merges them, deduplicates by sequence number, and produces unified chunk files identical to the single-file WAL path.
