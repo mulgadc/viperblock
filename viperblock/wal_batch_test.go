@@ -240,16 +240,18 @@ func TestFailedSuccessorHeaderCanBeRetried(t *testing.T) {
 	require.Equal(t, data, readBlocks(t, reopened, 0, 1))
 }
 
-func TestInitialOpenAcceptsEmptyWAL(t *testing.T) {
+// An existing empty WAL file is not reused: another opener may own the name.
+// Recovery removes such a stub before the start path opens the WAL.
+func TestInitialOpenRefusesAnExistingEmptyWAL(t *testing.T) {
 	vb, _ := newEnospcTestVB(t)
 	path := filepath.Join(t.TempDir(), "wal")
 	require.NoError(t, os.WriteFile(path, nil, 0600))
 	wal := &WAL{WALMagic: vb.WAL.WALMagic}
-	require.NoError(t, vb.OpenWAL(wal, path))
-	t.Cleanup(func() { _ = wal.DB[0].Close() })
+	require.ErrorIs(t, vb.OpenWAL(wal, path), ErrWALAlreadyOpen)
+	require.Empty(t, wal.DB)
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	require.Equal(t, int64(vb.WALHeaderSize()), info.Size())
+	require.Zero(t, info.Size())
 }
 
 func TestBarrierWaitingForSyncObservesRollbackFailure(t *testing.T) {
