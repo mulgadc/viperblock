@@ -2018,9 +2018,6 @@ const walStagingDir = ".staging"
 
 // openWALLocked creates and opens a new WAL file. Caller must hold wal.mu.
 func (vb *VB) openWALLocked(wal *WAL, filename string, exclusive bool) error {
-	if err := os.MkdirAll(filepath.Dir(filename), 0750); err != nil {
-		return fmt.Errorf("create WAL directory: %w", err)
-	}
 	switch wal.WALMagic {
 	case vb.WAL.WALMagic:
 		return wal.publish(filename, vb.WALHeader(), !exclusive)
@@ -2032,6 +2029,9 @@ func (vb *VB) openWALLocked(wal *WAL, filename string, exclusive bool) error {
 }
 
 func (wal *WAL) openBlockWAL(filename string, header []byte) error {
+	if err := os.MkdirAll(filepath.Dir(filename), 0750); err != nil {
+		return fmt.Errorf("create WAL directory: %w", err)
+	}
 	file, err := os.OpenFile(filename, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0600)
 	if err != nil {
 		return fmt.Errorf("open WAL file: %w", err)
@@ -2051,21 +2051,33 @@ func (wal *WAL) openBlockWAL(filename string, header []byte) error {
 // then links it to filename, which fails if the name exists. The name thus
 // never appears without a durable header, and has one owner.
 func (wal *WAL) publish(filename string, header []byte, first bool) error {
-	if _, err := os.Lstat(filename); err == nil {
-		return fmt.Errorf("%w: %s", ErrWALAlreadyOpen, filename)
+	// The parent is resolved as the kernel resolves it, before any ".." is
+	// cleaned, and the resolved directory is used for every step after.
+	raw := "."
+	if i := strings.LastIndex(filename, string(filepath.Separator)); i >= 0 {
+		raw = filename[:i+1]
+	}
+	if err := os.MkdirAll(raw, 0750); err != nil {
+		return fmt.Errorf("create WAL directory: %w", err)
+	}
+	dirs, err := walkedDirs(raw)
+	if err != nil {
+		return fmt.Errorf("resolve WAL directory: %w", err)
+	}
+	dir := dirs[len(dirs)-1]
+	final := filepath.Join(dir, filepath.Base(filename))
+	if _, err := os.Lstat(final); err == nil {
+		return fmt.Errorf("%w: %s", ErrWALAlreadyOpen, final)
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("stat WAL file: %w", err)
 	}
-	dir := filepath.Dir(filename)
-	staging := filepath.Join(dir, walStagingDir)
-	if err := os.MkdirAll(staging, 0750); err != nil {
-		return fmt.Errorf("create WAL staging directory: %w", err)
+	staging, unlock, err := wal.lockStaging(dir, first)
+	if err != nil {
+		return err
 	}
-	if first {
-		wal.clearStaging(staging)
-	}
+	defer unlock()
 
-	tmp, err := os.CreateTemp(staging, filepath.Base(filename)+".*")
+	tmp, err := os.CreateTemp(staging, filepath.Base(final)+".*")
 	if err != nil {
 		return fmt.Errorf("create staged WAL file: %w", err)
 	}
@@ -2081,50 +2093,79 @@ func (wal *WAL) publish(filename string, header []byte, first bool) error {
 	}
 	err = errors.Join(err, tmp.Close())
 	if err == nil {
-		err = os.Link(staged, filename)
+		err = os.Link(staged, final)
 		if errors.Is(err, fs.ErrExist) {
-			err = fmt.Errorf("%w: %s", ErrWALAlreadyOpen, filename)
+			err = fmt.Errorf("%w: %s", ErrWALAlreadyOpen, final)
 		}
 	}
 	if err != nil {
 		return errors.Join(err, wal.remove(staged))
 	}
-	_ = wal.remove(staged) // a stale staging name holds nothing; the next first open clears it
-
-	file, err := os.OpenFile(filename, os.O_APPEND|os.O_RDWR, 0600)
-	if err != nil {
-		return errors.Join(fmt.Errorf("open WAL file: %w", err), wal.remove(filename))
+	if err := wal.remove(staged); err != nil {
+		// A second name would keep the generation's data after reclaim.
+		return errors.Join(fmt.Errorf("remove staged WAL name: %w", err), wal.remove(final))
 	}
-	dirs := []string{dir}
-	if first {
-		if dirs, err = walkedDirs(dir); err != nil {
-			err = fmt.Errorf("resolve WAL directory: %w", err)
-		}
+
+	file, err := os.OpenFile(final, os.O_APPEND|os.O_RDWR, 0600)
+	if err != nil {
+		return errors.Join(fmt.Errorf("open WAL file: %w", err), wal.remove(final))
+	}
+	if !first {
+		dirs = []string{dir}
 	}
 	for _, d := range dirs {
-		if err != nil {
-			break
+		if err := wal.syncDirEntry(d); err != nil {
+			return errors.Join(fmt.Errorf("sync WAL directory %s: %w", d, err), file.Close(), wal.remove(final))
 		}
-		if err = wal.syncDirEntry(d); err != nil {
-			err = fmt.Errorf("sync WAL directory %s: %w", d, err)
-		}
-	}
-	if err != nil {
-		return errors.Join(err, file.Close(), wal.remove(filename))
 	}
 	wal.DB = append(wal.DB, file)
 	return nil
 }
 
-// clearStaging removes files a crash left in the staging directory. None is
-// a published WAL: a staged name that was linked shares its inode with one.
+var stagedWALName = regexp.MustCompile(`\.bin\.[0-9]+$`)
+
+// lockStaging opens the staging directory under dir, which must be a real
+// directory, and holds a shared lock on it until unlock. A first open first
+// clears stale staged files, but only while no other publisher holds the lock.
+func (wal *WAL) lockStaging(dir string, first bool) (string, func(), error) {
+	staging := filepath.Join(dir, walStagingDir)
+	if err := os.Mkdir(staging, 0750); err != nil && !errors.Is(err, fs.ErrExist) {
+		return "", nil, fmt.Errorf("create WAL staging directory: %w", err)
+	}
+	info, err := os.Lstat(staging)
+	if err != nil {
+		return "", nil, fmt.Errorf("stat WAL staging directory: %w", err)
+	}
+	if !info.IsDir() {
+		return "", nil, fmt.Errorf("WAL staging path %s is not a directory", staging)
+	}
+	d, err := os.Open(staging)
+	if err != nil {
+		return "", nil, fmt.Errorf("open WAL staging directory: %w", err)
+	}
+	fd := int(d.Fd())
+	if first && syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+		wal.clearStaging(staging)
+	}
+	if err := syscall.Flock(fd, syscall.LOCK_SH); err != nil {
+		_ = d.Close()
+		return "", nil, fmt.Errorf("lock WAL staging directory: %w", err)
+	}
+	return staging, func() {
+		_ = syscall.Flock(fd, syscall.LOCK_UN)
+		_ = d.Close()
+	}, nil
+}
+
+// clearStaging removes staged WAL files a crash left behind. The caller holds
+// the exclusive lock, so no publisher is using one.
 func (wal *WAL) clearStaging(staging string) {
 	entries, err := os.ReadDir(staging)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
-		if !e.IsDir() {
+		if e.Type().IsRegular() && stagedWALName.MatchString(e.Name()) {
 			_ = wal.remove(filepath.Join(staging, e.Name()))
 		}
 	}

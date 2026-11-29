@@ -189,13 +189,20 @@ func TestOpenWALThroughSymlinksSyncsTheRealParents(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(root, "real", "wal"), filepath.Join(root, "hop2", "l2")))
 	require.NoError(t, os.Symlink(filepath.Join(root, "hop2", "l2"), filepath.Join(root, "hop1", "l1")))
 
-	// The kernel follows "jump" before "..", so the real base is b/data.
-	dirs, err := walkedDirs(root + "/a/jump/../data")
-	require.NoError(t, err)
+	// The kernel follows "jump" before "..", so the file lands in b/data, and
+	// the directories synced are those on that path.
+	dotdot := root + "/a/jump/../data"
+	dwal := &WAL{BaseDir: dotdot, WALMagic: vb.WAL.WALMagic}
+	dsyncs := recordSyncs(dwal, filepath.Join(root, "b", "data", "wal.bin"))
+	require.NoError(t, vb.OpenWAL(dwal, dotdot+"/wal.bin"))
+	closeWALFiles(t, dwal)
+	assert.FileExists(t, filepath.Join(root, "b", "data", "wal.bin"))
+	assert.NoFileExists(t, filepath.Join(root, "a", "data", "wal.bin"))
+	devents := dsyncs.list()
 	for _, d := range []string{filepath.Join(root, "a"), filepath.Join(root, "b"), filepath.Join(root, "b", "data")} {
-		assert.Contains(t, dirs, d)
+		assert.Contains(t, devents, "dir:"+d)
 	}
-	assert.NotContains(t, dirs, filepath.Join(root, "a", "data"))
+	assert.NotContains(t, devents, "dir:"+filepath.Join(root, "a", "data"))
 
 	// Through OpenWAL, every ancestor of the file's real directory is synced,
 	// and so is the directory that holds each link.
@@ -385,7 +392,7 @@ func TestRecoveryIgnoresATornStagedFile(t *testing.T) {
 	staging := filepath.Join(filepath.Dir(current), walStagingDir)
 	require.NoError(t, os.MkdirAll(staging, 0o750))
 	torn := bytes.Repeat([]byte{0xee}, vb.WALHeaderSize()+64)
-	require.NoError(t, os.WriteFile(filepath.Join(staging, "wal.torn"), torn, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(staging, "wal.00000001.bin.4242"), torn, 0o600))
 
 	reopened := reopenAfterCrash(t, vb)
 	got, err := reopened.ReadAt(0, uint64(len(payload)))
@@ -424,4 +431,105 @@ func TestRecoveryAcceptsAGenerationCrashedBeforeItsFirstFlush(t *testing.T) {
 	got, err := reopened.ReadAt(0, uint64(len(payload)))
 	require.NoError(t, err)
 	assert.True(t, bytes.Equal(payload, got), "block 0 after the crash")
+}
+
+// pauseRotation blocks vb's next rotation once its staged file is synced and
+// before it links the file. It returns the rotation's result channel and a
+// release function.
+func pauseRotation(t *testing.T, vb *VB, next string) (<-chan error, func()) {
+	t.Helper()
+	paused, release := make(chan struct{}), make(chan struct{})
+	syncs := recordSyncs(&vb.WAL, next)
+	var once sync.Once
+	syncs.onFile = func() { once.Do(func() { close(paused); <-release }) }
+	result := make(chan error, 1)
+	go func() { result <- vb.WriteWALToChunk(true) }()
+	<-paused
+	var released sync.Once
+	free := func() { released.Do(func() { close(release) }) }
+	t.Cleanup(free)
+	return result, free
+}
+
+// A first open while a rotation is staging its file does not remove that
+// file: the rotation still publishes.
+func TestFirstOpenDoesNotClearALivePublishersStagedFile(t *testing.T) {
+	vb := newDirSyncVB(t)
+	require.NoError(t, vb.WriteAt(0, bytes.Repeat([]byte{0x81}, int(vb.BlockSize))))
+	require.NoError(t, vb.Flush())
+	next := chunkWALPath(vb, vb.WAL.WallNum.Load()+1)
+	result, release := pauseRotation(t, vb, next)
+	require.Len(t, stagedFiles(t, next), 1)
+
+	other := &WAL{BaseDir: vb.WAL.BaseDir, WALMagic: vb.WAL.WALMagic}
+	require.NoError(t, vb.OpenWAL(other, chunkWALPath(vb, vb.WAL.WallNum.Load()+5)))
+	closeWALFiles(t, other)
+	require.Len(t, stagedFiles(t, next), 1, "the first open removed a live publisher's staged file")
+
+	release()
+	require.NoError(t, <-result)
+	assert.FileExists(t, next)
+}
+
+// A crash after the staged file is synced and before it is linked leaves no
+// final name, and recovery returns every flushed block.
+func TestRecoveryAfterACrashBeforeTheLink(t *testing.T) {
+	vb := newDirSyncVB(t)
+	payload := bytes.Repeat([]byte{0x82}, int(vb.BlockSize))
+	require.NoError(t, vb.WriteAt(0, payload))
+	require.NoError(t, vb.Flush())
+	next := chunkWALPath(vb, vb.WAL.WallNum.Load()+1)
+	result, release := pauseRotation(t, vb, next)
+	assert.NoFileExists(t, next, "the name must not exist before the link")
+
+	reopened := reopenAfterCrash(t, vb)
+	got, err := reopened.ReadAt(0, uint64(len(payload)))
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(payload, got), "block 0 after a crash before the link")
+	release()
+	<-result
+}
+
+// A staging path that is a symlink is refused, so a sweep can never follow
+// it into the WAL directory and remove live generations.
+func TestOpenWALRefusesASymlinkedStagingDirectory(t *testing.T) {
+	vb := newDirSyncVB(t)
+	payload := bytes.Repeat([]byte{0x83}, int(vb.BlockSize))
+	require.NoError(t, vb.WriteAt(0, payload))
+	require.NoError(t, vb.Flush())
+	current := chunkWALPath(vb, vb.WAL.WallNum.Load())
+	walDir := filepath.Dir(current)
+	staging := filepath.Join(walDir, walStagingDir)
+	require.NoError(t, os.RemoveAll(staging))
+	require.NoError(t, os.Symlink(walDir, staging))
+
+	other := &WAL{BaseDir: vb.WAL.BaseDir, WALMagic: vb.WAL.WALMagic}
+	err := vb.OpenWAL(other, chunkWALPath(vb, vb.WAL.WallNum.Load()+5))
+	require.ErrorContains(t, err, "is not a directory")
+	require.FileExists(t, current)
+	records, _, err := vb.readWALFileForRecovery(current)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+}
+
+// A staged name that cannot be removed fails the rotation before the new file
+// is used, so no second name keeps the generation's data after reclaim.
+func TestRotationFailsWhenTheStagedNameCannotBeRemoved(t *testing.T) {
+	vb := newDirSyncVB(t)
+	num := vb.WAL.WallNum.Load()
+	active := vb.WAL.DB[len(vb.WAL.DB)-1]
+	next := chunkWALPath(vb, num+1)
+	vb.WAL.removeFile = func(name string) error {
+		if strings.Contains(name, string(filepath.Separator)+walStagingDir+string(filepath.Separator)) {
+			return syscall.EPERM
+		}
+		return os.Remove(name)
+	}
+	require.NoError(t, vb.WriteAt(0, bytes.Repeat([]byte{0x84}, int(vb.BlockSize))))
+	require.NoError(t, vb.Flush())
+
+	require.ErrorIs(t, vb.WriteWALToChunk(true), syscall.EPERM)
+	assert.Equal(t, num, vb.WAL.WallNum.Load())
+	assert.Same(t, active, vb.WAL.DB[len(vb.WAL.DB)-1])
+	assert.NoFileExists(t, next, "the published name must be removed")
 }
