@@ -1263,3 +1263,53 @@ func TestInheritedRead_FragmentedSnapshotStaysSerial(t *testing.T) {
 		})
 	}
 }
+
+// TestFragmentedRead_FanOutWithOneCompetitor: with one other read in flight on
+// the volume, a fragmented read still fetches its runs in parallel.
+func TestFragmentedRead_FanOutWithOneCompetitor(t *testing.T) {
+	const volumeName = "vol-frag-one-competitor"
+	root, written := seedFragmentedVolume(t, volumeName, nil)
+	bs := uint64(DefaultBlockSize)
+	length := uint64(fragRequestBlocks) * bs
+
+	reader, _ := fragReader(t, root, volumeName, nil, 0, true, 1)
+	openFragWALs(t, reader)
+	sb := newScriptedBackend(reader.Backend)
+	reader.Backend = sb
+	compHold, soloHold := make(chan struct{}), make(chan struct{})
+	sb.onPayload = func(_ context.Context, c chunkCall) error {
+		switch c.req {
+		case 1:
+			holdFor(t, soloHold)
+		case 2:
+			holdFor(t, compHold)
+		}
+		return nil
+	}
+
+	compDone := make(chan error, 1)
+	go func() {
+		_, err := reader.ReadAtCtx(context.WithValue(context.Background(), fragRequestKey{}, 2), 40*bs, bs)
+		compDone <- err
+	}()
+	sb.awaitPayload(t, 2)
+
+	soloDone := make(chan error, 1)
+	var soloGot []byte
+	go func() {
+		var err error
+		soloGot, err = reader.ReadAtCtx(context.WithValue(context.Background(), fragRequestKey{}, 1), 0, length)
+		soloDone <- err
+	}()
+	sb.awaitPayload(t, 1)
+	sb.quietFor(1, quietWindow)
+	_, peak, _, _ := sb.stat(1)
+	assert.Greater(t, peak, 1, "a fragmented read with one competitor fetched its runs serially")
+	assert.LessOrEqual(t, peak, fragRequestFetchBound)
+
+	close(soloHold)
+	require.NoError(t, <-soloDone)
+	require.Equal(t, written[:length], soloGot)
+	close(compHold)
+	require.NoError(t, <-compDone)
+}
