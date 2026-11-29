@@ -36,7 +36,7 @@ func benchWALVB(b *testing.B, sharded, encrypted bool) *VB {
 		WALSyncInterval:   -1,
 		// No backpressure drain: the cases time WAL appends and syncs only.
 		MaxPendingBytes: 1 << 40,
-		Cache:             Cache{Config: CacheConfig{Size: 0}},
+		Cache:           Cache{Config: CacheConfig{Size: 0}},
 	}, FileBackend, file.FileConfig{VolumeName: name, VolumeSize: volumeSize, BaseDir: root})
 	require.NoError(b, err)
 	require.NoError(b, vb.Backend.Init())
