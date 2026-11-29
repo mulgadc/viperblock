@@ -182,37 +182,49 @@ func TestRotationFailsWhenTheNewDirectoryEntrySyncFails(t *testing.T) {
 	assert.True(t, bytes.Equal(payload, got), "block 0 after the retried rotation")
 }
 
-// A failed directory sync on the first open leaves an empty file, which a
-// retry of the same open accepts.
+// A failed directory sync on the first open removes a file the open created,
+// and puts back to empty a file that was empty before it. Either way a retry
+// of the same open succeeds.
 func TestOpenWALRetriesAfterADirectorySyncFailure(t *testing.T) {
-	vb, _ := newEnospcTestVB(t)
-	base := t.TempDir()
-	wal := &WAL{BaseDir: base, WALMagic: vb.WAL.WALMagic}
-	path := filepath.Join(base, "wal.bin")
-	syncs := recordSyncs(wal)
-	syncs.failDir = func(dir string) error {
-		if _, err := os.Stat(path); err == nil && dir == base {
-			return syscall.EIO
-		}
-		return nil
+	for _, preexisting := range []bool{false, true} {
+		t.Run(map[bool]string{false: "created", true: "preexisting-empty"}[preexisting], func(t *testing.T) {
+			vb, _ := newEnospcTestVB(t)
+			base := t.TempDir()
+			wal := &WAL{BaseDir: base, WALMagic: vb.WAL.WALMagic}
+			path := filepath.Join(base, "wal.bin")
+			if preexisting {
+				require.NoError(t, os.WriteFile(path, nil, 0o600))
+			}
+			syncs := recordSyncs(wal)
+			syncs.failDir = func(dir string) error {
+				if info, err := os.Stat(path); err == nil && info.Size() > 0 && dir == base {
+					return syscall.EIO
+				}
+				return nil
+			}
+
+			require.ErrorIs(t, vb.OpenWAL(wal, path), syscall.EIO)
+			assert.Empty(t, wal.DB)
+			if preexisting {
+				info, err := os.Stat(path)
+				require.NoError(t, err)
+				assert.Zero(t, info.Size(), "a file that was empty before the open must be empty again")
+			} else {
+				assert.NoFileExists(t, path, "a file the failed open created must be removed")
+			}
+
+			syncs.mu.Lock()
+			syncs.failDir = nil
+			syncs.mu.Unlock()
+			require.NoError(t, vb.OpenWAL(wal, path))
+			t.Cleanup(func() {
+				for _, f := range wal.DB {
+					_ = f.Close()
+				}
+			})
+			require.Len(t, wal.DB, 1)
+		})
 	}
-
-	require.ErrorIs(t, vb.OpenWAL(wal, path), syscall.EIO)
-	assert.Empty(t, wal.DB)
-	info, err := os.Stat(path)
-	require.NoError(t, err)
-	assert.Zero(t, info.Size(), "a failed open must leave the file empty")
-
-	syncs.mu.Lock()
-	syncs.failDir = nil
-	syncs.mu.Unlock()
-	require.NoError(t, vb.OpenWAL(wal, path))
-	t.Cleanup(func() {
-		for _, f := range wal.DB {
-			_ = f.Close()
-		}
-	})
-	require.Len(t, wal.DB, 1)
 }
 
 // The block-to-object WAL is never synced by a guest flush, so its open
@@ -228,4 +240,26 @@ func TestBlockToObjectWALOpenSyncsNoDirectory(t *testing.T) {
 		}
 	})
 	assert.Empty(t, syncs.list())
+}
+
+// A crash after a rotation and before any flush into the new generation
+// leaves a header-only file; recovery accepts it and keeps every flushed block.
+func TestRecoveryAcceptsAGenerationCrashedBeforeItsFirstFlush(t *testing.T) {
+	vb := openEncryptedVBInDir(t, t.TempDir(), "crash-before-first-flush", nil)
+	vb.StopChunkUploader()
+	t.Cleanup(func() { vb.StopWALSyncer() })
+
+	payload := bytes.Repeat([]byte{0x5a}, int(vb.BlockSize))
+	require.NoError(t, vb.WriteAt(0, payload))
+	require.NoError(t, vb.Flush())
+	next := chunkWALPath(vb, vb.WAL.WallNum.Load()+1)
+	require.NoError(t, vb.WriteWALToChunk(true))
+	info, err := os.Stat(next)
+	require.NoError(t, err)
+	require.Equal(t, int64(vb.WALHeaderSize()), info.Size(), "the new generation must hold only its header")
+
+	reopened := reopenAfterCrash(t, vb)
+	got, err := reopened.ReadAt(0, uint64(len(payload)))
+	require.NoError(t, err)
+	assert.True(t, bytes.Equal(payload, got), "block 0 after the crash")
 }
