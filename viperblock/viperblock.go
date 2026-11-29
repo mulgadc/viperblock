@@ -5730,13 +5730,14 @@ func (vb *VB) readRun(ctx context.Context, cb ConsecutiveBlock, extra int, extra
 	return nil
 }
 
-// requestFetchWorkers caps the fetchers, the caller included, that a sole
+// requestFetchWorkers caps the fetchers, the caller included, that a
 // fragmented block-store read uses at once.
 const requestFetchWorkers = 8
 
 // fetchFanoutReads is the most reads in flight on the volume at which a
-// fragmented read still gets extra fetchers.
-var fetchFanoutReads int64 = 1
+// fragmented read still gets extra fetchers, so at most 32 of its backend
+// reads are in flight at once.
+const fetchFanoutReads = 4
 
 // readRunAt is readRun on the slice of data that cb covers.
 func (vb *VB) readRunAt(ctx context.Context, cb ConsecutiveBlock, extra int, extraSeqNums []uint64, data []byte) error {
@@ -5771,11 +5772,12 @@ func (vb *VB) fetchRuns(ctx context.Context, runs ConsecutiveBlocks, data []byte
 	return nil
 }
 
-// fetchRunsBounded reads runs in order on the caller. A sole read also gets up
-// to requestFetchWorkers-1 extra workers, which stop taking runs once another
-// read arrives. It returns after every worker stops, with the first failure.
+// fetchRunsBounded reads runs in order on the caller. While no more than
+// fetchFanoutReads reads are in flight, a read also gets up to
+// requestFetchWorkers-1 extra workers, which stop taking runs once more
+// arrive. It returns after every worker stops, with the first failure.
 func (vb *VB) fetchRunsBounded(ctx context.Context, runs ConsecutiveBlocks, data []byte) error {
-	if len(runs) < 2 || vb.readsInFlight.Load() > fetchFanoutReads {
+	if n := vb.readsInFlight.Load(); len(runs) < 2 || n < 1 || n > fetchFanoutReads {
 		for _, cb := range runs {
 			if err := vb.fetchRun(ctx, cb, 0, nil, data); err != nil {
 				return err

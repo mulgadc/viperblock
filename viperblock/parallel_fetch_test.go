@@ -19,8 +19,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// fragRequestFetchBound is the fan-out a sole default block-store read may
-// reach. Competing, legacy and inherited reads stay serial.
+// fragRequestFetchBound is the fan-out a default block-store read may reach
+// while no more than fetchFanoutReads reads are in flight. Legacy and
+// inherited reads stay serial.
 const fragRequestFetchBound = 8
 
 const (
@@ -954,13 +955,18 @@ func TestFragmentedRead_SoloFanOutYieldsToCompetitors(t *testing.T) {
 			return err
 		}, nil},
 		{"partial-write-rmw", func(ctx context.Context, vb *VB) error {
-			return vb.WriteAtCtx(ctx, rmwBlock*bs+512, patch)
+			// Each competitor patches its own block, so they share no RMW lock.
+			block := uint64(rmwBlock + ctx.Value(fragRequestKey{}).(int) - 2)
+			return vb.WriteAtCtx(ctx, block*bs+512, patch)
 		}, func(t *testing.T, vb *VB) {
-			want := bytes.Clone(written[rmwBlock*bs : (rmwBlock+1)*bs])
-			copy(want[512:], patch)
-			got, err := vb.ReadAtCtx(context.Background(), rmwBlock*bs, bs)
-			require.NoError(t, err)
-			require.Equal(t, want, got, "the RMW lost the bytes around its patch")
+			for k := range uint64(fetchFanoutReads) {
+				block := rmwBlock + k
+				want := bytes.Clone(written[block*bs : (block+1)*bs])
+				copy(want[512:], patch)
+				got, err := vb.ReadAtCtx(context.Background(), block*bs, bs)
+				require.NoError(t, err)
+				require.Equal(t, want, got, "the RMW lost the bytes around its patch")
+			}
 		}},
 	}
 
@@ -993,7 +999,7 @@ func TestFragmentedRead_SoloFanOutYieldsToCompetitors(t *testing.T) {
 				case c.req == 1:
 					initialHeld <- struct{}{}
 					holdFor(t, soloHold)
-				case c.req == 2:
+				case c.req >= 2:
 					holdFor(t, compHold)
 				}
 				return nil
@@ -1022,14 +1028,24 @@ func TestFragmentedRead_SoloFanOutYieldsToCompetitors(t *testing.T) {
 			}
 			assert.True(t, sb.quietFor(1, quietWindow), "a sole read fanned out past the per-request bound")
 
-			compDone := make(chan error, 1)
-			go func() {
-				compDone <- comp.run(context.WithValue(context.Background(), fragRequestKey{}, 2), reader)
-			}()
-			sb.awaitPayload(t, 2)
-			sb.quietFor(2, quietWindow)
-			_, compPeak, _, _ := sb.stat(2)
-			assert.Equal(t, 1, compPeak, "a competitor of a sole read fanned out")
+			// fetchFanoutReads competitors, each its own request, put the
+			// volume over the fan-out threshold.
+			compDone := make(chan error, fetchFanoutReads)
+			comps := make([]int, 0, fetchFanoutReads)
+			for k := range fetchFanoutReads {
+				req := 2 + k
+				comps = append(comps, req)
+				go func() {
+					compDone <- comp.run(context.WithValue(context.Background(), fragRequestKey{}, req), reader)
+				}()
+				sb.awaitPayload(t, req)
+				sb.quietFor(req, quietWindow)
+			}
+			lastPeak := func() int {
+				_, p, _, _ := sb.stat(comps[len(comps)-1])
+				return p
+			}
+			assert.Equal(t, 1, lastPeak(), "the read that put the volume over the threshold fanned out")
 
 			// Release the sole group with runs left while the competitor is held.
 			serialPhase.Store(true)
@@ -1043,8 +1059,10 @@ func TestFragmentedRead_SoloFanOutYieldsToCompetitors(t *testing.T) {
 						continue
 					}
 					sb.quietFor(1, quietWindow)
-					if inflight, _, _, _ := sb.stat(2); inflight != 1 {
-						compHeld = false
+					for _, req := range comps {
+						if inflight, _, _, _ := sb.stat(req); inflight < 1 {
+							compHeld = false
+						}
 					}
 					select {
 					case soloTokens <- struct{}{}:
@@ -1056,16 +1074,21 @@ func TestFragmentedRead_SoloFanOutYieldsToCompetitors(t *testing.T) {
 				}
 			}
 			serialMu.Lock()
-			assert.Equal(t, 1, serialPeak, "the sole read kept extra fetchers while a competitor was active")
+			assert.Equal(t, 1, serialPeak, "the read kept extra fetchers with the volume over the threshold")
 			assert.Equal(t, fragRequestBlocks-fragRequestFetchBound, serialCalls, "runs after the initial group did not all start in the serial phase")
 			serialMu.Unlock()
 			assert.True(t, compHeld, "the competitor's held call ended before the sole read finished")
 			require.Equal(t, written[:length], soloGot)
 
 			close(compHold)
-			require.NoError(t, <-compDone)
-			_, compPeak, _, _ = sb.stat(2)
-			assert.Equal(t, 1, compPeak, "a competitor of a sole read fanned out")
+			for range comps {
+				require.NoError(t, <-compDone)
+			}
+			for _, req := range comps {
+				_, peak, _, _ := sb.stat(req)
+				assert.LessOrEqual(t, peak, fragRequestFetchBound, "a competitor fanned out past the per-request bound")
+			}
+			assert.Equal(t, 1, lastPeak(), "the read that put the volume over the threshold fanned out")
 			if comp.check != nil {
 				comp.check(t, reader)
 			}

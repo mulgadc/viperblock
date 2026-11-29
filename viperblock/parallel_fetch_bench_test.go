@@ -4,9 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -230,10 +228,6 @@ func pfbConcurrent(b *testing.B, n int, read func(j int) error) {
 // for warmed, single-run, contiguous and fragmented reads, concurrent misses,
 // and partial writes under fragmented read load.
 func BenchmarkParallelFetch(b *testing.B) {
-	if v := os.Getenv("VB_FANOUT"); v != "" {
-		n, _ := strconv.ParseInt(v, 10, 64)
-		fetchFanoutReads = n
-	}
 	const name = "vol-pfb"
 	root := pfbSeed(b, name)
 	bs := uint64(DefaultBlockSize)
@@ -361,7 +355,14 @@ func BenchmarkParallelFetch(b *testing.B) {
 		// so every write's RMW read misses, while 16 readers keep fragmented
 		// 1 MiB reads in flight on the same volume.
 		writeRoot := pfbSeed(b, name)
-		b.Run(prefix+"partial-write-under-frag-load", func(b *testing.B) {
+		// Three readers leave room under the fan-out threshold, so they fan
+		// out beside the writes: the case that threshold costs most.
+		for _, readers := range []int{16, 3} {
+		caseName := "partial-write-under-frag-load"
+		if readers != 16 {
+			caseName = fmt.Sprintf("%s-x%d", caseName, readers)
+		}
+		b.Run(prefix+caseName, func(b *testing.B) {
 			b.ReportAllocs()
 			fixture := pfbFixture(b, writeRoot)
 			patch := make([]byte, 512)
@@ -372,9 +373,9 @@ func BenchmarkParallelFetch(b *testing.B) {
 			start := func() {
 				vb = pfbOpen(b, writeRoot, name, 0, delay, true)
 				stop = make(chan struct{})
-				for j := range 16 {
+				for j := range readers {
 					wg.Go(func() {
-						for k := j; ; k += 16 {
+						for k := j; ; k += readers {
 							select {
 							case <-stop:
 								return
@@ -421,11 +422,50 @@ func BenchmarkParallelFetch(b *testing.B) {
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*pfbWritesPerOp), "ns/write")
 			b.ReportMetric(float64(bgReads.Load())/elapsed.Seconds(), "bg-reads/s")
 		})
+		}
+
+		// Cold 4 KiB misses beside three fragmented readers that fan out.
+		b.Run(prefix+"miss-4KiB-under-frag-load-x3", func(b *testing.B) {
+			vb := pfbOpen(b, root, name, 0, delay, false)
+			stop := make(chan struct{})
+			var wg sync.WaitGroup
+			for j := range 3 {
+				wg.Go(func() {
+					for k := j; ; k += 3 {
+						select {
+						case <-stop:
+							return
+						default:
+						}
+						if _, err := vb.ReadAtCtx(ctx, uint64(k%pfbWindows)*window, window); err != nil {
+							b.Error(err)
+							return
+						}
+					}
+				})
+			}
+			b.SetBytes(int64(bs))
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				block := uint64(pfbFragBlocks + i%pfbFragBlocks)
+				i++
+				if _, err := vb.ReadAtCtx(ctx, block*bs, bs); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			close(stop)
+			wg.Wait()
+		})
+
 
 		// Each op starts a sole cold fragmented 1 MiB read and holds its chunk
 		// payload reads. Once the held group is complete, it starts one timed
 		// operation and releases the group when that operation reaches the backend.
-		arrival := func(caseName string, opRoot string, writable bool, arrive func(vb *VB, op int) error) {
+		// holders fragmented reads are started one after another and held, so
+		// each settles at the width the scheduler gives it before the next.
+		arrival := func(caseName string, opRoot string, writable bool, holders int, arrive func(vb *VB, op int) error) {
 			b.Run(prefix+caseName, func(b *testing.B) {
 				b.ReportAllocs()
 				fixture := pfbFixture(b, opRoot)
@@ -443,6 +483,7 @@ func BenchmarkParallelFetch(b *testing.B) {
 				// both callers before the benchmark stops and its fixture is retired.
 				var gate *pfbSoloGate
 				var soloDone, arrived chan error
+				soloLeft := 0
 				released := false
 				release := func() {
 					if !released {
@@ -454,10 +495,10 @@ func BenchmarkParallelFetch(b *testing.B) {
 					release()
 					cancelSolo()
 					stall := time.After(pfbStall)
-					for soloDone != nil || arrived != nil {
+					for soloLeft > 0 || arrived != nil {
 						select {
 						case <-soloDone:
-							soloDone = nil
+							soloLeft--
 						case <-arrived:
 							arrived = nil
 						case <-stall:
@@ -480,35 +521,39 @@ func BenchmarkParallelFetch(b *testing.B) {
 					}
 					gate, released, arrived = newPfbSoloGate(), false, nil
 					db.gate.Store(gate)
-					soloDone = make(chan error, 1)
-					go func() {
-						_, err := vb.ReadAtCtx(soloCtx, uint64(op%pfbWindows)*window, window)
-						soloDone <- err
-					}()
-
+					soloDone = make(chan error, holders)
 					b.StopTimer()
-					select {
-					case <-gate.held:
-					case err := <-soloDone:
-						soloDone = nil
-						abort("the sole read returned %v before its first held fetch", err)
-					case <-time.After(pfbStall):
-						abort("no held solo fetch within %v", pfbStall)
-					}
-					width := 1
-				settle:
-					for width < pfbSoloWidth {
+					total := 0
+					for h := range holders {
+						soloLeft++
+						go func() {
+							_, err := vb.ReadAtCtx(soloCtx, uint64((op*holders+h)%pfbWindows)*window, window)
+							soloDone <- err
+						}()
 						select {
 						case <-gate.held:
-							width++
-						case <-time.After(pfbQuiet):
-							break settle
+						case err := <-soloDone:
+							soloLeft--
+							abort("held read %d returned %v before its first held fetch", h, err)
+						case <-time.After(pfbStall):
+							abort("no held fetch of read %d within %v", h, pfbStall)
 						}
+						width := 1
+					settle:
+						for width < pfbSoloWidth {
+							select {
+							case <-gate.held:
+								width++
+							case <-time.After(pfbQuiet):
+								break settle
+							}
+						}
+						if width != 1 && width != pfbSoloWidth {
+							abort("held read %d held %d fetches; want 1 or %d", h, width, pfbSoloWidth)
+						}
+						total += width
 					}
-					if width != 1 && width != pfbSoloWidth {
-						abort("the sole read held %d fetches; want 1 or %d", width, pfbSoloWidth)
-					}
-					widths[width]++
+					widths[total]++
 					b.StartTimer()
 
 					began := time.Now()
@@ -543,14 +588,16 @@ func BenchmarkParallelFetch(b *testing.B) {
 						abort("arriving operation: %v", arriveErr)
 					}
 					arrivalTotal += time.Since(began)
-					select {
-					case err := <-soloDone:
-						soloDone = nil
-						if err != nil {
-							abort("sole read: %v", err)
+					for soloLeft > 0 {
+						select {
+						case err := <-soloDone:
+							soloLeft--
+							if err != nil {
+								abort("held read: %v", err)
+							}
+						case <-time.After(pfbStall):
+							abort("a held read did not finish within %v", pfbStall)
 						}
-					case <-time.After(pfbStall):
-						abort("the sole read did not finish within %v", pfbStall)
 					}
 					db.gate.Store(nil)
 					op++
@@ -561,20 +608,27 @@ func BenchmarkParallelFetch(b *testing.B) {
 				require.Equal(b, fixture, pfbFixture(b, opRoot), "a writable engine changed the backend fixture")
 				require.Len(b, widths, 1, "the sole read changed width between ops: %v", widths)
 				for width := range widths {
-					b.ReportMetric(float64(width), "solo-width")
+					b.ReportMetric(float64(width), "held-width")
 				}
 				b.ReportMetric(float64(arrivalTotal.Nanoseconds())/float64(b.N), "arrival-ns/op")
 			})
 		}
-		arrival("arrival-miss-4KiB", root, false, func(vb *VB, op int) error {
-			block := uint64(pfbFragBlocks + op%pfbFragBlocks)
-			_, err := vb.ReadAtCtx(ctx, block*bs, bs)
-			return err
-		})
 		patch := make([]byte, 512)
-		arrival("arrival-partial-write", pfbSeed(b, name), true, func(vb *VB, op int) error {
-			block := uint64(pfbFragBlocks + op%pfbFragBlocks)
-			return vb.WriteAt(block*bs+512, patch)
-		})
+		writeSeed := pfbSeed(b, name)
+		for _, holders := range []int{1, 3} {
+			suffix := ""
+			if holders > 1 {
+				suffix = fmt.Sprintf("-beside-x%d", holders)
+			}
+			arrival("arrival-miss-4KiB"+suffix, root, false, holders, func(vb *VB, op int) error {
+				block := uint64(pfbFragBlocks + op%pfbFragBlocks)
+				_, err := vb.ReadAtCtx(ctx, block*bs, bs)
+				return err
+			})
+			arrival("arrival-partial-write"+suffix, writeSeed, true, holders, func(vb *VB, op int) error {
+				block := uint64(pfbFragBlocks + op%pfbFragBlocks)
+				return vb.WriteAt(block*bs+512, patch)
+			})
+		}
 	}
 }
