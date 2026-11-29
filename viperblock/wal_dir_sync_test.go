@@ -134,7 +134,9 @@ func TestRotationPublishesASyncedHeaderThenSyncsTheDirectory(t *testing.T) {
 	last := len(sizes) - 1
 	assert.Equal(t, int64(vb.WALHeaderSize()), sizes[last], "the full header must be in the file when it is synced")
 	assert.False(t, seen[last], "the final name must not exist before the header is synced")
-	require.Equal(t, []string{"dir:" + filepath.Dir(next)}, events[fileAt+1:], "rotation syncs only the WAL directory, after the file")
+	staging := filepath.Join(filepath.Dir(next), walStagingDir)
+	require.Equal(t, []string{"dir:" + staging, "dir:" + filepath.Dir(next)}, events[fileAt+1:],
+		"rotation syncs the staging directory after the unlink, then only the WAL directory")
 	assert.Equal(t, int64(vb.WALHeaderSize()), dirSize, "the published file must hold its header at the directory sync")
 	assert.Empty(t, stagedFiles(t, next))
 }
@@ -532,4 +534,48 @@ func TestRotationFailsWhenTheStagedNameCannotBeRemoved(t *testing.T) {
 	assert.Equal(t, num, vb.WAL.WallNum.Load())
 	assert.Same(t, active, vb.WAL.DB[len(vb.WAL.DB)-1])
 	assert.NoFileExists(t, next, "the published name must be removed")
+}
+
+// A symlink whose target climbs back out ("sub/child/../..") resolves to the
+// parent of sub; the file is published there, where recovery looks for it.
+func TestOpenWALThroughAClimbingSymlinkPublishesInTheResolvedDirectory(t *testing.T) {
+	vb := newDirSyncVB(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "p", "sub", "child"), 0o750))
+	link := filepath.Join(root, "p", "sub", "up")
+	require.NoError(t, os.Symlink(filepath.Join(root, "p", "sub", "child", "..", ".."), link))
+
+	dirs, resolved, err := walkedDirs(link)
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(root, "p"), resolved)
+	assert.Contains(t, dirs, filepath.Join(root, "p", "sub"))
+
+	wal := &WAL{BaseDir: link, WALMagic: vb.WAL.WALMagic}
+	require.NoError(t, vb.OpenWAL(wal, link+"/wal.bin"))
+	closeWALFiles(t, wal)
+	assert.FileExists(t, filepath.Join(root, "p", "wal.bin"))
+	assert.NoFileExists(t, filepath.Join(root, "p", "sub", "wal.bin"))
+}
+
+// A failed sync of the staging directory after the unlink fails the rotation
+// and removes the published name, so no restored link can outlive reclaim.
+func TestRotationFailsWhenTheStagingDirectorySyncFails(t *testing.T) {
+	vb := newDirSyncVB(t)
+	num := vb.WAL.WallNum.Load()
+	next := chunkWALPath(vb, num+1)
+	staging := filepath.Join(filepath.Dir(next), walStagingDir)
+	syncs := recordSyncs(&vb.WAL, next)
+	syncs.setFailDir(func(dir string) error {
+		if dir == staging {
+			return syscall.EIO
+		}
+		return nil
+	})
+	require.NoError(t, vb.WriteAt(0, bytes.Repeat([]byte{0x85}, int(vb.BlockSize))))
+	require.NoError(t, vb.Flush())
+
+	require.ErrorIs(t, vb.WriteWALToChunk(true), syscall.EIO)
+	assert.Equal(t, num, vb.WAL.WallNum.Load())
+	assert.NoFileExists(t, next)
 }

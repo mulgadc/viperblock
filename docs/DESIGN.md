@@ -240,7 +240,7 @@ All multi-byte fields are big-endian. Each block record includes a CRC32 checksu
 
 ## WAL Lifecycle
 
-1. **Open**: A new WAL file for `{volume}/wal/chunks/wal.{walNum:08d}.bin` is built in `wal/chunks/.staging/`. Its header is written and synced there, then it is linked to its final name, which fails if the name exists, and the WAL directory is synced. On the first open of a volume, stale staging files are removed first, and every directory that holds an entry on the resolved path to the WAL directory is synced too. A failed step fails the open and removes the names it made
+1. **Open**: A new WAL file for `{volume}/wal/chunks/wal.{walNum:08d}.bin` is built in `wal/chunks/.staging/`. Its header is written and synced there, then it is linked to its final name, which fails if the name exists; the staged name is removed and the staging directory synced, and the WAL directory is synced. On the first open of a volume, stale staging files are removed first, and every directory that holds an entry on the resolved path to the WAL directory is synced too. A failed step fails the open and removes the names it made
 2. **Write**: `Flush()` appends block records from the write buffer
 3. **Sync**: A background goroutine calls `fsync` every 200ms if the dirty flag is set
 4. **Rotate**: `WriteWALToChunk()` syncs the current file, then opens the next generation as in step 1 (the WAL directory only). A failed step fails the rotation and keeps the current generation active; if removing the new name also fails, later rotations are refused until a restart, whose recovery removes the leftover header-only file

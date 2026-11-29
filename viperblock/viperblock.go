@@ -2060,11 +2060,10 @@ func (wal *WAL) publish(filename string, header []byte, first bool) error {
 	if err := os.MkdirAll(raw, 0750); err != nil {
 		return fmt.Errorf("create WAL directory: %w", err)
 	}
-	dirs, err := walkedDirs(raw)
+	dirs, dir, err := walkedDirs(raw)
 	if err != nil {
 		return fmt.Errorf("resolve WAL directory: %w", err)
 	}
-	dir := dirs[len(dirs)-1]
 	final := filepath.Join(dir, filepath.Base(filename))
 	if _, err := os.Lstat(final); err == nil {
 		return fmt.Errorf("%w: %s", ErrWALAlreadyOpen, final)
@@ -2101,9 +2100,13 @@ func (wal *WAL) publish(filename string, header []byte, first bool) error {
 	if err != nil {
 		return errors.Join(err, wal.remove(staged))
 	}
+	// A second name would keep the generation's data after reclaim, so its
+	// removal must be durable too.
 	if err := wal.remove(staged); err != nil {
-		// A second name would keep the generation's data after reclaim.
 		return errors.Join(fmt.Errorf("remove staged WAL name: %w", err), wal.remove(final))
+	}
+	if err := wal.syncDirEntry(staging); err != nil {
+		return errors.Join(fmt.Errorf("sync WAL staging directory: %w", err), wal.remove(final))
 	}
 
 	file, err := os.OpenFile(final, os.O_APPEND|os.O_RDWR, 0600)
@@ -2172,13 +2175,13 @@ func (wal *WAL) clearStaging(staging string) {
 }
 
 // walkedDirs returns each directory that holds an entry on the path to dir,
-// resolved one component at a time as the kernel does, then dir itself.
-func walkedDirs(dir string) ([]string, error) {
+// resolved one component at a time as the kernel does, and the resolved dir.
+func walkedDirs(dir string) ([]string, string, error) {
 	path := dir
 	if !filepath.IsAbs(path) {
 		wd, err := os.Getwd()
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		path = wd + string(filepath.Separator) + path
 	}
@@ -2206,18 +2209,18 @@ func walkedDirs(dir string) ([]string, error) {
 		next := filepath.Join(cur, c)
 		info, err := os.Lstat(next)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
 			cur = next
 			continue
 		}
 		if hops++; hops > 40 {
-			return nil, fmt.Errorf("%s: %w", dir, syscall.ELOOP)
+			return nil, "", fmt.Errorf("%s: %w", dir, syscall.ELOOP)
 		}
 		target, err := os.Readlink(next)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if filepath.IsAbs(target) {
 			cur = string(filepath.Separator)
@@ -2225,7 +2228,7 @@ func walkedDirs(dir string) ([]string, error) {
 		rest = append(strings.Split(target, string(filepath.Separator)), rest...)
 	}
 	add(cur)
-	return out, nil
+	return out, cur, nil
 }
 
 func (wal *WAL) syncNewFile(f *os.File) error {
