@@ -93,6 +93,14 @@ func (g *fakeGate) serve(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code></Error>`))
 			return
 		}
+		if rng := r.Header.Get("Range"); rng != "" {
+			var from, to int
+			if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &from, &to); err == nil && from <= to && to < len(body) {
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(body[from : to+1])
+				return
+			}
+		}
 		_, _ = w.Write(body)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -185,7 +193,7 @@ func failoverBackend(t *testing.T, host string, fallbacks ...string) (*Backend, 
 // writeAndReadBack writes n objects and reads each back, all under one bound.
 func writeAndReadBack(ctx context.Context, backend *Backend, n int) error {
 	for i := range n {
-		key := fmt.Sprintf("chunks/%04d", i)
+		key := fmt.Sprintf("chunks/chunk.%08d.bin", i)
 		want := bytes.Repeat([]byte{byte(i)}, 4096)
 		if err := backend.WriteKeyCtx(ctx, key, want); err != nil {
 			return fmt.Errorf("write %s: %w", key, err)
@@ -295,7 +303,7 @@ func TestGateFailoverOffKeepsOneGate(t *testing.T) {
 			require.NoError(t, backend.InitReadOnlyCtx(context.Background()))
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			require.Error(t, backend.WriteKeyCtx(ctx, "chunks/0000", []byte("x")))
+			require.Error(t, backend.WriteKeyCtx(ctx, "chunks/chunk.00000000.bin", []byte("x")))
 			require.Zero(t, peer.requests.Load())
 		})
 	}
@@ -321,7 +329,7 @@ func TestGateFailoverSkipsDeadTiers(t *testing.T) {
 	errs := make(chan error, 16)
 	for w := range 16 {
 		wg.Go(func() {
-			key := fmt.Sprintf("chunks/w%02d", w)
+			key := fmt.Sprintf("chunks/chunk.%08d.bin", 100+w)
 			if err := backend.WriteKeyCtx(ctx, key, []byte(key)); err != nil {
 				errs <- err
 			}
@@ -353,15 +361,13 @@ func TestGateFailoverMutableKeyPinned(t *testing.T) {
 	local.fakeGate = &fakeGate{store: store}
 	local.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut && r.URL.Path == local.heldKey {
-			select {
-			case <-local.release:
-			case <-r.Context().Done():
-				return
-			}
+			<-local.release
 		}
 		local.serve(w, r)
 	}))
 	t.Cleanup(local.Close)
+	var released sync.Once
+	t.Cleanup(func() { released.Do(func() { close(local.release) }) })
 
 	backend, _ := failoverBackend(t, local.URL, peer.URL)
 	backend.config.HTTPClient = &http.Client{Timeout: 300 * time.Millisecond}
@@ -374,7 +380,7 @@ func TestGateFailoverMutableKeyPinned(t *testing.T) {
 	require.Error(t, backend.WriteKeyCtx(ctx, key, []byte("v2")), "a write of the pinned key went elsewhere")
 	require.Zero(t, peer.requests.Load(), "a write of a pinned key reached the peer")
 
-	close(local.release)
+	released.Do(func() { close(local.release) })
 	require.NoError(t, backend.WriteKeyCtx(ctx, key, []byte("v3")))
 	got, err := backend.ReadKeyCtx(ctx, key)
 	require.NoError(t, err)
@@ -485,4 +491,132 @@ func TestGateFailoverVerifiesPeerCertificates(t *testing.T) {
 	require.Zero(t, misnamed.requests.Load(), "a gate whose certificate does not name it got a request")
 	require.Positive(t, good.requests.Load())
 	require.Equal(t, 2, logs.count(gateRolloverMsg), "\n%s", logs.buf.String())
+}
+
+// newHeldGate holds every PUT of key until release is closed, then applies it,
+// the way a resumed gate applies a write its client stopped waiting for.
+func newHeldGate(t *testing.T, store *objectStore, key string) (*fakeGate, func()) {
+	t.Helper()
+	release := make(chan struct{})
+	g := &fakeGate{store: store}
+	g.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Path == key {
+			<-release
+		}
+		g.serve(w, r)
+	}))
+	t.Cleanup(g.Close)
+	var once sync.Once
+	releaseFn := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseFn)
+	return g, releaseFn
+}
+
+// A caller that gives up on a mutable write does not make it safe to send the
+// next write of that key elsewhere: the gate may still apply the first one.
+func TestGateFailoverCallerCancelPinsMutableKey(t *testing.T) {
+	store := &objectStore{objects: map[string][]byte{}}
+	peer := newFakeGate(t, store)
+	key := "checkpoints/blocks.live.bin"
+	local, release := newHeldGate(t, store, "/bucket/vol-failover000001/"+key)
+	backend, _ := failoverBackend(t, local.URL, peer.URL)
+	require.NoError(t, backend.InitReadOnlyCtx(context.Background()))
+
+	short, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	require.Error(t, backend.WriteKeyCtx(short, key, []byte("v1")))
+
+	// Down the local gate for everything else; the pinned key must not move.
+	backend.gateSet.mu.Lock()
+	backend.gateSet.markDownLocked(0, "test")
+	backend.gateSet.mu.Unlock()
+	require.NoError(t, backend.WriteKeyCtx(context.Background(), "chunks/chunk.00000001.bin", []byte("c")))
+	require.Positive(t, peer.requests.Load(), "other traffic did not move to the peer")
+	peerBefore := peer.requests.Load()
+
+	done := make(chan error, 1)
+	go func() { done <- backend.WriteKeyCtx(context.Background(), key, []byte("v2")) }()
+	time.Sleep(300 * time.Millisecond)
+	require.Equal(t, peerBefore, peer.requests.Load(), "a write of a pinned key reached the peer")
+	release()
+	require.NoError(t, <-done)
+	require.Equal(t, peerBefore, peer.requests.Load())
+}
+
+// Only chunk PUTs are cancelled and resent when a gate stalls. A WAL PUT on
+// the same stalled gate keeps its own transport timeout, then moves on.
+func TestGateFailoverEarlyCancelOnlyChunks(t *testing.T) {
+	peer := newFakeGate(t, &objectStore{objects: map[string][]byte{}})
+	for _, c := range []struct {
+		key       string
+		cancelled bool
+	}{
+		{"chunks/chunk.00000000000000000003.00000000000000000007.bin", true},
+		{"wal/chunks/wal.00000007.bin", false},
+	} {
+		t.Run(c.key, func(t *testing.T) {
+			backend, _ := failoverBackend(t, stalledEndpoint(t), peer.URL)
+			backend.config.HTTPClient = &http.Client{Timeout: 2 * time.Second}
+			require.NoError(t, backend.InitReadOnlyCtx(context.Background()))
+			start := time.Now()
+			require.NoError(t, backend.WriteKeyCtx(context.Background(), c.key, []byte("x")))
+			took := time.Since(start)
+			if c.cancelled {
+				require.Less(t, took, 2*time.Second, "a chunk PUT waited for the transport timeout")
+			} else {
+				require.GreaterOrEqual(t, took, 2*time.Second, "a WAL PUT was cancelled early")
+			}
+		})
+	}
+}
+
+// A completion on the gate early in a read must not hide a freeze that comes
+// later: each stall window is judged on its own.
+func TestGateFailoverStallAfterOverlappingCompletion(t *testing.T) {
+	store := &objectStore{objects: map[string][]byte{}}
+	want := bytes.Repeat([]byte("0123456789abcdef"), 32<<10)
+	store.objects["bucket/vol-failover000001/chunks/chunk.00000009.bin"] = want
+	peer := newFakeGate(t, store)
+
+	bodyStarted := make(chan struct{})
+	frozen := make(chan struct{})
+	stop := make(chan struct{})
+	var startOnce, freezeOnce sync.Once
+	local := &fakeGate{store: store}
+	local.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-frozen:
+			<-stop
+			return
+		default:
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "chunk.00000009.bin") {
+			w.Header().Set("Content-Length", strconv.Itoa(len(want)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(want[:len(want)/4])
+			w.(http.Flusher).Flush()
+			startOnce.Do(func() { close(bodyStarted) })
+			<-stop
+			return
+		}
+		local.serve(w, r)
+	}))
+	t.Cleanup(local.Close)
+	t.Cleanup(func() { close(stop) })
+
+	backend, _ := failoverBackend(t, local.URL, peer.URL)
+	require.NoError(t, backend.InitReadOnlyCtx(context.Background()))
+	go func() {
+		<-bodyStarted
+		_ = backend.WriteKeyCtx(context.Background(), "chunks/chunk.00000010.bin", []byte("overlap"))
+		freezeOnce.Do(func() { close(frozen) })
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	got, err := backend.ReadKeyCtx(ctx, "chunks/chunk.00000009.bin")
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Less(t, time.Since(start), 5*time.Second)
 }

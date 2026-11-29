@@ -187,6 +187,9 @@ type S3Backend struct {
 	// header from a PutObject response. Updated by the deserialize middleware
 	// registered in InitCtx; read via NearFull().
 	backendNearFull atomic.Bool
+
+	// gateSet routes requests over the gate list; nil with one gate.
+	gateSet *gateSet
 }
 
 type Backend struct {
@@ -427,10 +430,10 @@ func (backend *Backend) InitReadOnlyCtx(ctx context.Context) error {
 // fallback gates. Without them the client is exactly the single-gate one.
 func (backend *Backend) addGateFailover(opts *s3.Options) {
 	gates := gateList(backend.config.Host, backend.config.FallbackHosts)
-	if len(gates) < 2 || !gateFailoverEnabled() {
+	if len(gates) < 2 || gates[0] != normalizeEndpoint(backend.config.Host) || !gateFailoverEnabled() {
 		return
 	}
-	set := newGateSet(gates, backend.config.gateTiming, func() *slog.Logger { return backend.log })
+	set := newGateSet(backend.config.VolumeName, gates, backend.config.gateTiming, func() *slog.Logger { return backend.log })
 	set.probe = func(ctx context.Context) error {
 		_, err := backend.config.s3Client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(backend.config.Bucket)},
 			func(o *s3.Options) { o.RetryMaxAttempts = 1 })
@@ -439,6 +442,7 @@ func (backend *Backend) addGateFailover(opts *s3.Options) {
 		}
 		return nil
 	}
+	backend.gateSet = set
 	opts.EndpointResolverV2 = &gateResolver{set: set, base: s3.NewDefaultEndpointResolverV2()}
 	opts.APIOptions = append(opts.APIOptions, func(stack *middleware.Stack) error {
 		return stack.Finalize.Insert(set, "Retry", middleware.After)

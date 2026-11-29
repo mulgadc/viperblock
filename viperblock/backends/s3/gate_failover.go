@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -64,7 +65,9 @@ func (t gateTiming) withDefaults() gateTiming {
 	return t
 }
 
-// gateList returns the ordered, deduplicated gate endpoints, host first.
+// gateList returns the ordered, deduplicated gate endpoints, host first. An
+// entry that is not a plain scheme, host and port is dropped, so no credential
+// in a URL reaches a log line.
 func gateList(host string, fallbacks []string) []string {
 	seen := make(map[string]bool, len(fallbacks)+1)
 	var out []string
@@ -74,6 +77,9 @@ func gateList(host string, fallbacks []string) []string {
 			continue
 		}
 		e := normalizeEndpoint(h)
+		if u, err := url.Parse(e); err != nil || u.User != nil || u.RawQuery != "" || u.Host == "" {
+			continue
+		}
 		if !seen[e] {
 			seen[e] = true
 			out = append(out, e)
@@ -95,7 +101,7 @@ type probeGateKey struct{}
 
 type gateAttempt struct {
 	gate       int
-	started    time.Time
+	started    time.Time // start of the current stall window
 	cancel     context.CancelCauseFunc
 	replayable bool
 	timer      *time.Timer
@@ -119,6 +125,7 @@ type gateSet struct {
 	gates  []*gateState
 	timing gateTiming
 	log    func() *slog.Logger
+	volume string
 
 	// probe asks one gate for an answer; nil means the gate answered.
 	probe func(ctx context.Context) error
@@ -131,8 +138,8 @@ type gateSet struct {
 	fallbackGets int64
 }
 
-func newGateSet(endpoints []string, timing gateTiming, log func() *slog.Logger) *gateSet {
-	s := &gateSet{timing: timing.withDefaults(), log: log, pins: map[string]int{}}
+func newGateSet(volume string, endpoints []string, timing gateTiming, log func() *slog.Logger) *gateSet {
+	s := &gateSet{volume: volume, timing: timing.withDefaults(), log: log, pins: map[string]int{}}
 	for _, e := range endpoints {
 		s.gates = append(s.gates, &gateState{endpoint: e, inflight: map[*gateAttempt]struct{}{}})
 	}
@@ -203,7 +210,7 @@ func (s *gateSet) end(a *gateAttempt, answered, ok bool, op string) {
 		s.fallbackPuts++
 		if !s.tookOver {
 			s.tookOver = true
-			s.log().Info(gateTookOverMsg, "gate", g.endpoint, "op", op)
+			s.log().Info(gateTookOverMsg, "volumeName", s.volume, "gate", g.endpoint, "op", op)
 		}
 	case "GetObject":
 		s.fallbackGets++
@@ -260,11 +267,11 @@ func (s *gateSet) markDownLocked(gate int, reason string) {
 		s.tookOver = false
 		s.fallbackPuts, s.fallbackGets = 0, 0
 	}
-	s.log().Warn(gateRolloverMsg, "from", g.endpoint, "to", s.gates[s.firstUpLocked()].endpoint, "reason", reason)
+	s.log().Warn(gateRolloverMsg, "volumeName", s.volume, "from", g.endpoint, "to", s.gates[s.firstUpLocked()].endpoint, "reason", reason)
 }
 
 // checkStall runs each stallAfter while an attempt waits. If its gate has
-// answered nothing since the attempt began, one probe decides if it is down.
+// answered nothing in that window, one probe decides if it is down.
 func (s *gateSet) checkStall(a *gateAttempt) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -276,6 +283,7 @@ func (s *gateSet) checkStall(a *gateAttempt) {
 		g.probing = true
 		go s.runProbe(a.gate)
 	}
+	a.started = time.Now()
 	a.timer.Reset(s.timing.stallAfter)
 }
 
@@ -300,7 +308,7 @@ func (s *gateSet) runProbe(gate int) {
 	routed := s.firstUpLocked()
 	g.down = false
 	if gate < routed || s.gates[routed].down {
-		s.log().Info(gateRecoveredMsg, "gate", g.endpoint, "from", s.gates[routed].endpoint,
+		s.log().Info(gateRecoveredMsg, "volumeName", s.volume, "gate", g.endpoint, "from", s.gates[routed].endpoint,
 			"fallback_puts", s.fallbackPuts, "fallback_gets", s.fallbackGets)
 	}
 }
@@ -357,6 +365,12 @@ func writeOnceKey(path string) bool {
 	return strings.Contains(path, "/chunks/") || strings.Contains(path, "/wal/")
 }
 
+// chunkKey reports a chunk object, written once under a new id: the only
+// write a stalled gate's attempt may be cancelled and resent for.
+func chunkKey(path string) bool {
+	return strings.Contains(path, "/chunks/chunk.") && strings.HasSuffix(path, ".bin")
+}
+
 var replayableReads = map[string]bool{
 	"GetObject": true, "HeadObject": true, "HeadBucket": true, "ListObjectsV2": true,
 }
@@ -380,7 +394,7 @@ func (s *gateSet) HandleFinalize(ctx context.Context, in middleware.FinalizeInpu
 	key := req.URL.Path
 	writeOnce := writeOnceKey(key)
 	mutable := (op == "PutObject" || op == "DeleteObject") && !writeOnce
-	replayable := replayableReads[op] || (op == "PutObject" && writeOnce)
+	replayable := replayableReads[op] || (op == "PutObject" && chunkKey(key))
 
 	tries := make(map[int]int, len(s.gates))
 	var (
@@ -410,9 +424,16 @@ func (s *gateSet) HandleFinalize(ctx context.Context, in middleware.FinalizeInpu
 
 		var answered bool
 		out, md, answered, err = s.attempt(ctx, gate, attemptIn, next, replayable, op)
-		if err == nil || answered || ctx.Err() != nil {
-			if mutable && answered {
+		if err == nil || answered {
+			if mutable {
 				s.unpin(key, gate)
+			}
+			return out, md, err
+		}
+		if ctx.Err() != nil {
+			// The caller gave up, but the gate may still apply the write.
+			if mutable && classifyGateErr(err) != gateNotReached {
+				s.pin(key, gate)
 			}
 			return out, md, err
 		}
