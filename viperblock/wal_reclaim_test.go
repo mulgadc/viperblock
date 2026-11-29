@@ -31,12 +31,17 @@ func walDirBytes(t *testing.T, vb *VB) (int, int64) {
 	require.NoError(t, err)
 
 	var total int64
+	count := 0
 	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
 		info, err := e.Info()
 		require.NoError(t, err)
 		total += info.Size()
+		count++
 	}
-	return len(entries), total
+	return count, total
 }
 
 // TestWALReclaimBoundsLocalGrowth is the regression gate. A consolidated WAL

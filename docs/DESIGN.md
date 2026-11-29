@@ -240,11 +240,11 @@ All multi-byte fields are big-endian. Each block record includes a CRC32 checksu
 
 ## WAL Lifecycle
 
-1. **Open**: A new WAL file is created at `{volume}/wal/chunks/wal.{walNum:08d}.bin`. Its header is written and synced, then its directory and every ancestor (both chains when the base is a symlink) are synced, before any record goes in. A failed sync fails the open and removes the file if this open created it
+1. **Open**: A new WAL file for `{volume}/wal/chunks/wal.{walNum:08d}.bin` is built in `wal/chunks/.staging/`. Its header is written and synced there, then it is linked to its final name, which fails if the name exists, and the WAL directory is synced. On the first open of a volume, stale staging files are removed first, and every directory that holds an entry on the resolved path to the WAL directory is synced too. A failed step fails the open and removes the names it made
 2. **Write**: `Flush()` appends block records from the write buffer
 3. **Sync**: A background goroutine calls `fsync` every 200ms if the dirty flag is set
-4. **Consolidate**: `WriteWALToChunk()` reads the WAL, deduplicates, and packs blocks into chunks
-5. **Rotate**: After consolidation, WALNum increments and a new WAL file is opened. Its header is synced, then its directory. A failed sync fails the rotation, removes the new file and keeps the current generation active
+4. **Rotate**: `WriteWALToChunk()` syncs the current file, then opens the next generation as in step 1 (the WAL directory only). A failed step fails the rotation and keeps the current generation active; if removing the new name also fails, later rotations are refused until a restart, whose recovery removes the leftover header-only file
+5. **Consolidate**: The rotated-out generation is read, deduplicated, and packed into chunks
 6. **Reclaim**: Once a durable map naming the generation's blocks exists, and the sequence counter that numbered them is durable, its local file is unlinked. For a format-1 volume that map is the live checkpoint; for a format-2 volume it is the newest committed head, its base and the deltas it names (see "Format 2: heads, deltas and bases" below)
 
 Step 6 waits for the checkpoint rather than following the upload directly.

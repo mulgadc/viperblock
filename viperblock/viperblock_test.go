@@ -2349,10 +2349,16 @@ func TestRecoverLocalWALsFileCleanup(t *testing.T) {
 			err = vb.RecoverLocalWALs()
 			require.NoError(t, err)
 
-			// Verify WAL directory is clean
+			// Verify WAL directory holds no file; the staging directory stays
 			entries, err = os.ReadDir(walDir)
 			require.NoError(t, err)
-			assert.Empty(t, entries, "WAL files should be removed after successful recovery")
+			var files []string
+			for _, e := range entries {
+				if !e.IsDir() {
+					files = append(files, e.Name())
+				}
+			}
+			assert.Empty(t, files, "WAL files should be removed after successful recovery")
 		})
 	})
 }

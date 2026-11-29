@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"net"
@@ -26,8 +27,10 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
@@ -1061,6 +1064,7 @@ type WAL struct {
 	truncateFile func(*os.File, int64) error
 	syncFile     func(*os.File) error
 	syncDir      func(string) error
+	removeFile   func(string) error
 
 	mu sync.RWMutex
 }
@@ -2008,106 +2012,186 @@ func (vb *VB) OpenWAL(wal *WAL, filename string) (err error) {
 	return vb.openWALLocked(wal, filename, false)
 }
 
+// walStagingDir is the child of the WAL directory where a new chunk WAL file
+// is built. Recovery skips directories, so a torn staged file is never read.
+const walStagingDir = ".staging"
+
 // openWALLocked creates and opens a new WAL file. Caller must hold wal.mu.
 func (vb *VB) openWALLocked(wal *WAL, filename string, exclusive bool) error {
 	if err := os.MkdirAll(filepath.Dir(filename), 0750); err != nil {
 		return fmt.Errorf("create WAL directory: %w", err)
 	}
-	chunk := wal.WALMagic == vb.WAL.WALMagic
-	var header []byte
-	switch {
-	case chunk:
-		header = vb.WALHeader()
-	case wal.WALMagic == vb.BlockToObjectWAL.WALMagic:
-		header = vb.BlockToObjectWALHeader()
+	switch wal.WALMagic {
+	case vb.WAL.WALMagic:
+		return wal.publish(filename, vb.WALHeader(), !exclusive)
+	case vb.BlockToObjectWAL.WALMagic:
+		return wal.openBlockWAL(filename, vb.BlockToObjectWALHeader())
 	default:
 		return errors.New("invalid WAL magic")
 	}
+}
 
-	// A chunk WAL file that this call creates is removed on failure; only
-	// the first open of a volume may reuse an existing empty file.
-	file, err := os.OpenFile(filename, os.O_CREATE|os.O_EXCL|os.O_APPEND|os.O_RDWR, 0600)
-	created := err == nil
-	if errors.Is(err, os.ErrExist) && (!chunk || !exclusive) {
-		file, err = os.OpenFile(filename, os.O_APPEND|os.O_RDWR, 0600)
-	}
+func (wal *WAL) openBlockWAL(filename string, header []byte) error {
+	file, err := os.OpenFile(filename, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0600)
 	if err != nil {
-		if chunk && errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("%w: %s", ErrWALAlreadyOpen, filename)
-		}
 		return fmt.Errorf("open WAL file: %w", err)
-	}
-	if chunk && !created {
-		info, err := file.Stat()
-		if err != nil {
-			_ = file.Close()
-			return fmt.Errorf("stat initial WAL file: %w", err)
-		}
-		if info.Size() > 0 {
-			_ = file.Close()
-			return fmt.Errorf("%w: %s", ErrWALAlreadyOpen, filename)
-		}
-	}
-	fail := func(err error) error {
-		err = errors.Join(err, file.Close())
-		if chunk && created {
-			err = errors.Join(err, os.Remove(filename))
-		}
-		return err
 	}
 	n, err := wal.write(file, header)
 	if err != nil || n != len(header) {
 		if err == nil {
 			err = io.ErrShortWrite
 		}
-		return fmt.Errorf("write WAL header: %w", fail(err))
-	}
-	if chunk {
-		if err := wal.makeDurable(file, filename, !exclusive); err != nil {
-			return fail(err)
-		}
+		return fmt.Errorf("write WAL header: %w", errors.Join(err, file.Close()))
 	}
 	wal.DB = append(wal.DB, file)
 	return nil
 }
 
-// makeDurable syncs a new WAL file, then the directory that names it, so a
-// name that survives a power loss has a durable header. On a volume's first
-// open it also syncs every ancestor, through a symlinked base on both chains.
-func (wal *WAL) makeDurable(file *os.File, filename string, ancestors bool) error {
-	syncFile := file.Sync
-	if wal.syncFile != nil {
-		syncFile = func() error { return wal.syncFile(file) }
-	}
-	if err := syncFile(); err != nil {
-		return fmt.Errorf("sync new WAL file: %w", err)
+// publish builds a chunk WAL file in the staging directory, syncs its header,
+// then links it to filename, which fails if the name exists. The name thus
+// never appears without a durable header, and has one owner.
+func (wal *WAL) publish(filename string, header []byte, first bool) error {
+	if _, err := os.Lstat(filename); err == nil {
+		return fmt.Errorf("%w: %s", ErrWALAlreadyOpen, filename)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("stat WAL file: %w", err)
 	}
 	dir := filepath.Dir(filename)
-	if !ancestors {
-		if err := wal.syncDirEntry(dir); err != nil {
-			return fmt.Errorf("sync WAL directory %s: %w", dir, err)
-		}
-		return nil
+	staging := filepath.Join(dir, walStagingDir)
+	if err := os.MkdirAll(staging, 0750); err != nil {
+		return fmt.Errorf("create WAL staging directory: %w", err)
 	}
-	chains := []string{dir}
-	resolved, err := filepath.EvalSymlinks(dir)
+	if first {
+		wal.clearStaging(staging)
+	}
+
+	tmp, err := os.CreateTemp(staging, filepath.Base(filename)+".*")
 	if err != nil {
-		return fmt.Errorf("resolve WAL directory: %w", err)
+		return fmt.Errorf("create staged WAL file: %w", err)
 	}
-	if resolved != dir {
-		chains = append(chains, resolved)
+	staged := tmp.Name()
+	n, err := wal.write(tmp, header)
+	if err == nil && n != len(header) {
+		err = io.ErrShortWrite
 	}
-	for _, chain := range chains {
-		for d := chain; ; d = filepath.Dir(d) {
-			if err := wal.syncDirEntry(d); err != nil {
-				return fmt.Errorf("sync WAL directory %s: %w", d, err)
-			}
-			if filepath.Dir(d) == d {
-				break
-			}
+	if err != nil {
+		err = fmt.Errorf("write WAL header: %w", err)
+	} else if err = wal.syncNewFile(tmp); err != nil {
+		err = fmt.Errorf("sync staged WAL file: %w", err)
+	}
+	err = errors.Join(err, tmp.Close())
+	if err == nil {
+		err = os.Link(staged, filename)
+		if errors.Is(err, fs.ErrExist) {
+			err = fmt.Errorf("%w: %s", ErrWALAlreadyOpen, filename)
 		}
 	}
+	if err != nil {
+		return errors.Join(err, wal.remove(staged))
+	}
+	_ = wal.remove(staged) // a stale staging name holds nothing; the next first open clears it
+
+	file, err := os.OpenFile(filename, os.O_APPEND|os.O_RDWR, 0600)
+	if err != nil {
+		return errors.Join(fmt.Errorf("open WAL file: %w", err), wal.remove(filename))
+	}
+	dirs := []string{dir}
+	if first {
+		if dirs, err = walkedDirs(dir); err != nil {
+			err = fmt.Errorf("resolve WAL directory: %w", err)
+		}
+	}
+	for _, d := range dirs {
+		if err != nil {
+			break
+		}
+		if err = wal.syncDirEntry(d); err != nil {
+			err = fmt.Errorf("sync WAL directory %s: %w", d, err)
+		}
+	}
+	if err != nil {
+		return errors.Join(err, file.Close(), wal.remove(filename))
+	}
+	wal.DB = append(wal.DB, file)
 	return nil
+}
+
+// clearStaging removes files a crash left in the staging directory. None is
+// a published WAL: a staged name that was linked shares its inode with one.
+func (wal *WAL) clearStaging(staging string) {
+	entries, err := os.ReadDir(staging)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			_ = wal.remove(filepath.Join(staging, e.Name()))
+		}
+	}
+}
+
+// walkedDirs returns each directory that holds an entry on the path to dir,
+// resolved one component at a time as the kernel does, then dir itself.
+func walkedDirs(dir string) ([]string, error) {
+	path := dir
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return nil, err
+		}
+		path = wd + string(filepath.Separator) + path
+	}
+	rest := strings.Split(path, string(filepath.Separator))
+	cur := string(filepath.Separator)
+	var out []string
+	seen := map[string]bool{}
+	add := func(d string) {
+		if !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	for hops := 0; len(rest) > 0; {
+		c := rest[0]
+		rest = rest[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		add(cur)
+		next := filepath.Join(cur, c)
+		info, err := os.Lstat(next)
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if hops++; hops > 40 {
+			return nil, fmt.Errorf("%s: %w", dir, syscall.ELOOP)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return nil, err
+		}
+		if filepath.IsAbs(target) {
+			cur = string(filepath.Separator)
+		}
+		rest = append(strings.Split(target, string(filepath.Separator)), rest...)
+	}
+	add(cur)
+	return out, nil
+}
+
+func (wal *WAL) syncNewFile(f *os.File) error {
+	if wal.syncFile != nil {
+		return wal.syncFile(f)
+	}
+	return f.Sync()
 }
 
 func (wal *WAL) syncDirEntry(dir string) error {
@@ -2115,6 +2199,13 @@ func (wal *WAL) syncDirEntry(dir string) error {
 		return wal.syncDir(dir)
 	}
 	return fsyncDir(dir)
+}
+
+func (wal *WAL) remove(name string) error {
+	if wal.removeFile != nil {
+		return wal.removeFile(name)
+	}
+	return os.Remove(name)
 }
 
 func (wal *WAL) write(file *os.File, data []byte) (int, error) {
