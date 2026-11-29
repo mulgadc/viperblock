@@ -167,6 +167,12 @@ type S3Config struct {
 
 	Host string
 
+	// FallbackHosts are the other gates, most preferred first. Host stays the
+	// preferred gate; these take traffic only while it does not answer.
+	FallbackHosts []string
+
+	gateTiming gateTiming
+
 	// s3Client is set by InitCtx and read by this backend's own methods. It is
 	// unexported to keep the SDK type out of viperblock's public API.
 	s3Client   *s3.Client
