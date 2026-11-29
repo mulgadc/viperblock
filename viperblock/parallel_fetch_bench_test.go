@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -228,6 +230,10 @@ func pfbConcurrent(b *testing.B, n int, read func(j int) error) {
 // for warmed, single-run, contiguous and fragmented reads, concurrent misses,
 // and partial writes under fragmented read load.
 func BenchmarkParallelFetch(b *testing.B) {
+	if v := os.Getenv("VB_FANOUT"); v != "" {
+		n, _ := strconv.ParseInt(v, 10, 64)
+		fetchFanoutReads = n
+	}
 	const name = "vol-pfb"
 	root := pfbSeed(b, name)
 	bs := uint64(DefaultBlockSize)
@@ -307,6 +313,22 @@ func BenchmarkParallelFetch(b *testing.B) {
 				i++
 			}
 		})
+
+		for _, qd := range []int{2, 4} {
+			b.Run(fmt.Sprintf("%sfrag-1MiB-qd%d", prefix, qd), func(b *testing.B) {
+				vb := pfbOpen(b, root, name, 0, delay, false)
+				b.SetBytes(int64(qd) * int64(window))
+				b.ReportAllocs()
+				i := 0
+				for b.Loop() {
+					pfbConcurrent(b, qd, func(j int) error {
+						_, err := vb.ReadAtCtx(ctx, uint64((i*qd+j)%pfbWindows)*window, window)
+						return err
+					})
+					i++
+				}
+			})
+		}
 
 		b.Run(prefix+"miss-4KiB-x32", func(b *testing.B) {
 			vb := pfbOpen(b, root, name, 0, delay, false)

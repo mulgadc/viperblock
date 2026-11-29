@@ -5734,6 +5734,10 @@ func (vb *VB) readRun(ctx context.Context, cb ConsecutiveBlock, extra int, extra
 // fragmented block-store read uses at once.
 const requestFetchWorkers = 8
 
+// fetchFanoutReads is the most reads in flight on the volume at which a
+// fragmented read still gets extra fetchers.
+var fetchFanoutReads int64 = 1
+
 // readRunAt is readRun on the slice of data that cb covers.
 func (vb *VB) readRunAt(ctx context.Context, cb ConsecutiveBlock, extra int, extraSeqNums []uint64, data []byte) error {
 	start := cb.BlockPosition * uint64(vb.BlockSize)
@@ -5771,7 +5775,7 @@ func (vb *VB) fetchRuns(ctx context.Context, runs ConsecutiveBlocks, data []byte
 // to requestFetchWorkers-1 extra workers, which stop taking runs once another
 // read arrives. It returns after every worker stops, with the first failure.
 func (vb *VB) fetchRunsBounded(ctx context.Context, runs ConsecutiveBlocks, data []byte) error {
-	if len(runs) < 2 || vb.readsInFlight.Load() != 1 {
+	if len(runs) < 2 || vb.readsInFlight.Load() > fetchFanoutReads {
 		for _, cb := range runs {
 			if err := vb.fetchRun(ctx, cb, 0, nil, data); err != nil {
 				return err
@@ -5800,7 +5804,7 @@ func (vb *VB) fetchRunsBounded(ctx context.Context, runs ConsecutiveBlocks, data
 
 	fetch := func(extra bool) {
 		for {
-			if extra && vb.readsInFlight.Load() > 1 {
+			if extra && vb.readsInFlight.Load() > fetchFanoutReads {
 				return
 			}
 			i := int(next.Add(1) - 1)
