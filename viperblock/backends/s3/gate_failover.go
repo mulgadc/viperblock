@@ -66,18 +66,25 @@ func (t gateTiming) withDefaults() gateTiming {
 }
 
 // gateList returns the ordered, deduplicated gate endpoints, host first. An
-// entry that is not a plain scheme, host and port is dropped, so no credential
-// in a URL reaches a log line.
+// entry that is not a plain scheme, host and port, or that uses a different
+// scheme than host, is dropped: no plaintext peer and no credential in a log.
 func gateList(host string, fallbacks []string) []string {
 	seen := make(map[string]bool, len(fallbacks)+1)
 	var out []string
+	scheme := ""
 	for _, h := range append([]string{host}, fallbacks...) {
 		h = strings.TrimSpace(h)
 		if h == "" {
 			continue
 		}
 		e := normalizeEndpoint(h)
-		if u, err := url.Parse(e); err != nil || u.User != nil || u.RawQuery != "" || u.Host == "" {
+		u, err := url.Parse(e)
+		if err != nil || u.User != nil || u.RawQuery != "" || u.Host == "" {
+			continue
+		}
+		if scheme == "" {
+			scheme = u.Scheme
+		} else if u.Scheme != scheme {
 			continue
 		}
 		if !seen[e] {
@@ -462,7 +469,7 @@ func (s *gateSet) attempt(ctx context.Context, gate int, in middleware.FinalizeI
 			if rerr != nil {
 				err = &gateBodyError{err: rerr}
 			} else {
-				res.Body = io.NopCloser(bytes.NewReader(data))
+				res.Body = &bufferedBody{Reader: bytes.NewReader(data), data: data}
 			}
 		}
 	}
@@ -487,4 +494,22 @@ func (r *gateResolver) ResolveEndpoint(ctx context.Context, p s3.EndpointParamet
 		p.Endpoint = aws.String(r.set.gates[gate].endpoint)
 	}
 	return r.base.ResolveEndpoint(ctx, p)
+}
+
+// bufferedBody is a response body already read inside the attempt. readBody
+// hands its bytes to the caller without a second copy.
+type bufferedBody struct {
+	*bytes.Reader
+
+	data []byte
+}
+
+func (b *bufferedBody) Close() error { return nil }
+
+// readBody returns the whole body, reusing the bytes a gate attempt read.
+func readBody(body io.Reader) ([]byte, error) {
+	if b, ok := body.(*bufferedBody); ok && b.Len() == len(b.data) {
+		return b.data, nil
+	}
+	return io.ReadAll(body)
 }
