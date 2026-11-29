@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -512,7 +511,7 @@ func (backend *Backend) readAtKey(ctx context.Context, fileType types.FileType, 
 	}
 	defer textResult.Body.Close()
 
-	res, err := io.ReadAll(textResult.Body)
+	res, err := readBody(textResult.Body)
 	if telemetry.ReadSizeOn() {
 		served = requestedSize(length, len(res))
 	}
@@ -650,7 +649,7 @@ func (backend *Backend) ReadFromCtx(ctx context.Context, volumeName string, file
 	}
 	defer textResult.Body.Close()
 
-	res, err := io.ReadAll(textResult.Body)
+	res, err := readBody(textResult.Body)
 	if telemetry.ReadSizeOn() {
 		telemetry.RecordBackendReadSize(ctx, fileTypeName(fileType), "inherited", volumeName, requestedSize(length, len(res)))
 	}
@@ -913,7 +912,7 @@ func (backend *Backend) ReadKeyCtx(ctx context.Context, key string) (data []byte
 		return nil, classifyReadErr(err)
 	}
 	defer out.Body.Close()
-	data, err = io.ReadAll(out.Body)
+	data, err = readBody(out.Body)
 	if telemetry.ReadSizeOn() {
 		served = len(data)
 	}

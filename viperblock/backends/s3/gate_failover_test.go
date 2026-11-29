@@ -620,3 +620,22 @@ func TestGateFailoverStallAfterOverlappingCompletion(t *testing.T) {
 	require.Equal(t, want, got)
 	require.Less(t, time.Since(start), 5*time.Second)
 }
+
+// A fallback must use the preferred gate's scheme, so a gate list cannot send
+// signed volume traffic to a plaintext endpoint.
+func TestGateListRefusesSchemeDowngrade(t *testing.T) {
+	require.Equal(t,
+		[]string{"https://10.0.0.1:8443", "https://10.0.0.2:8443"},
+		gateList("10.0.0.1:8443", []string{"http://10.0.0.3:8443", "10.0.0.2:8443", "https://user:pw@10.0.0.4:8443", "https://10.0.0.5:8443/?x=1"}))
+}
+
+// The body a gate attempt read reaches the caller without a second copy.
+func TestReadBodyReusesBufferedBytes(t *testing.T) {
+	data := []byte("chunk bytes")
+	got, err := readBody(&bufferedBody{Reader: bytes.NewReader(data), data: data})
+	require.NoError(t, err)
+	require.Equal(t, &data[0], &got[0], "the buffered body was copied again")
+	got, err = readBody(strings.NewReader("plain"))
+	require.NoError(t, err)
+	require.Equal(t, "plain", string(got))
+}
