@@ -373,6 +373,12 @@ What a sweep does with a snapshot of this volume depends on `VB.GCSnapshotReclai
 - **Off:** any committed snapshot of the volume, or a moved marker, latches GC off for the instance. Turn reclaim on only when every snapshot writer of the volume writes the intent record.
 - **On:** the sweep reads each own snapshot's checkpoint once and never deletes a chunk its own section names; a moved marker makes the next sweep rebuild the view. Pins only grow within a process: a deleted snapshot stops pinning when the volume is next opened. A snapshot of a clone can name this volume's chunks through its flat section; those chunks are also in the snapshot the clone came from, which pins them while it exists.
 
+**Snapshot chains: the caller contract.** A clone, a snapshot of that clone and every level below it read chunks of each ancestor volume. GC keeps them safe only if the caller keeps two rules. Spinifex refuses the deletes that break them (`InvalidSnapshot.InUse` and `VolumeInUse`), but two races can still break them there: a snapshot of a volume that is already being deleted, and a clone created while its source snapshot is being deleted.
+- A snapshot stays while a volume made from it exists.
+- A volume stays while it has snapshots.
+
+Together these delete a chain from the bottom up, so while any node below a volume exists, a committed snapshot of that volume exists and names every chunk the node inherits from it: GC on the volume is latched off (reclaim off) or pins those chunks (reclaim on). A caller that breaks either rule loses data, with GC or without it: a deleted volume takes its chunks with it, and a deleted base snapshot leaves its clones unable to open. `TestSnapshotChainGC_*` proves the rules for a three-deep chain in both modes.
+
 `VB.GCEnabled` remains opt-in for a caller that builds a `VB` directly; the nbdkit plugin's `gc_enabled` defaults to `true`, and Spinifex always passes it explicitly.
 
 **Numbered-checkpoint floor.** `LoadLiveCheckpointCtx` falls back to the older, numbered checkpoint (`checkpoints/blocks.%08d.bin`) when the live checkpoint is unreadable. That numbered checkpoint references chunks that may already be zero-refcount in the current live map. `ensureGCFloor` reads the current `WallNum`'s numbered checkpoint once per process lifetime and sets `GCFloor` to one past its highest referenced `ObjectID`, so GC never deletes anything that fallback path could still need. Net candidate predicate: **`GCFloor <= ObjectID < watermark` AND `refcount == 0`**.
