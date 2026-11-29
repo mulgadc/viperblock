@@ -358,70 +358,70 @@ func BenchmarkParallelFetch(b *testing.B) {
 		// Three readers leave room under the fan-out threshold, so they fan
 		// out beside the writes: the case that threshold costs most.
 		for _, readers := range []int{16, 3} {
-		caseName := "partial-write-under-frag-load"
-		if readers != 16 {
-			caseName = fmt.Sprintf("%s-x%d", caseName, readers)
-		}
-		b.Run(prefix+caseName, func(b *testing.B) {
-			b.ReportAllocs()
-			fixture := pfbFixture(b, writeRoot)
-			patch := make([]byte, 512)
-			var vb *VB
-			var stop chan struct{}
-			var wg sync.WaitGroup
-			var bgReads atomic.Int64
-			start := func() {
-				vb = pfbOpen(b, writeRoot, name, 0, delay, true)
-				stop = make(chan struct{})
-				for j := range readers {
-					wg.Go(func() {
-						for k := j; ; k += readers {
-							select {
-							case <-stop:
-								return
-							default:
-							}
-							if _, err := vb.ReadAtCtx(ctx, uint64(k%pfbWindows)*window, window); err != nil {
-								b.Error(err)
-								return
-							}
-							bgReads.Add(1)
-						}
-					})
-				}
+			caseName := "partial-write-under-frag-load"
+			if readers != 16 {
+				caseName = fmt.Sprintf("%s-x%d", caseName, readers)
 			}
-			halt := func() {
-				close(stop)
-				wg.Wait()
-				pfbRetire(vb)
-			}
-			groups := pfbFragBlocks / pfbWritesPerOp
-			start()
-			op := 0
-			began := time.Now()
-			b.ResetTimer()
-			for b.Loop() {
-				if op > 0 && op%groups == 0 {
-					b.StopTimer()
-					halt()
-					start()
-					b.StartTimer()
-				}
-				base := uint64(pfbFragBlocks + (op%groups)*pfbWritesPerOp)
-				for w := range uint64(pfbWritesPerOp) {
-					if err := vb.WriteAt((base+w)*bs+512, patch); err != nil {
-						b.Fatal(err)
+			b.Run(prefix+caseName, func(b *testing.B) {
+				b.ReportAllocs()
+				fixture := pfbFixture(b, writeRoot)
+				patch := make([]byte, 512)
+				var vb *VB
+				var stop chan struct{}
+				var wg sync.WaitGroup
+				var bgReads atomic.Int64
+				start := func() {
+					vb = pfbOpen(b, writeRoot, name, 0, delay, true)
+					stop = make(chan struct{})
+					for j := range readers {
+						wg.Go(func() {
+							for k := j; ; k += readers {
+								select {
+								case <-stop:
+									return
+								default:
+								}
+								if _, err := vb.ReadAtCtx(ctx, uint64(k%pfbWindows)*window, window); err != nil {
+									b.Error(err)
+									return
+								}
+								bgReads.Add(1)
+							}
+						})
 					}
 				}
-				op++
-			}
-			b.StopTimer()
-			elapsed := time.Since(began)
-			halt()
-			require.Equal(b, fixture, pfbFixture(b, writeRoot), "a writable engine changed the backend fixture")
-			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*pfbWritesPerOp), "ns/write")
-			b.ReportMetric(float64(bgReads.Load())/elapsed.Seconds(), "bg-reads/s")
-		})
+				halt := func() {
+					close(stop)
+					wg.Wait()
+					pfbRetire(vb)
+				}
+				groups := pfbFragBlocks / pfbWritesPerOp
+				start()
+				op := 0
+				began := time.Now()
+				b.ResetTimer()
+				for b.Loop() {
+					if op > 0 && op%groups == 0 {
+						b.StopTimer()
+						halt()
+						start()
+						b.StartTimer()
+					}
+					base := uint64(pfbFragBlocks + (op%groups)*pfbWritesPerOp)
+					for w := range uint64(pfbWritesPerOp) {
+						if err := vb.WriteAt((base+w)*bs+512, patch); err != nil {
+							b.Fatal(err)
+						}
+					}
+					op++
+				}
+				b.StopTimer()
+				elapsed := time.Since(began)
+				halt()
+				require.Equal(b, fixture, pfbFixture(b, writeRoot), "a writable engine changed the backend fixture")
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*pfbWritesPerOp), "ns/write")
+				b.ReportMetric(float64(bgReads.Load())/elapsed.Seconds(), "bg-reads/s")
+			})
 		}
 
 		// Cold 4 KiB misses beside three fragmented readers that fan out.
@@ -458,7 +458,6 @@ func BenchmarkParallelFetch(b *testing.B) {
 			close(stop)
 			wg.Wait()
 		})
-
 
 		// Each op starts a sole cold fragmented 1 MiB read and holds its chunk
 		// payload reads. Once the held group is complete, it starts one timed
