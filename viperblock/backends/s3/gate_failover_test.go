@@ -3,9 +3,16 @@ package s3
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -297,4 +304,182 @@ func TestGateList(t *testing.T) {
 		[]string{"https://10.0.0.1:8443", "https://10.0.0.2:8443", "https://192.168.1.2:8443"},
 		gateList("10.0.0.1:8443", []string{"https://10.0.0.1:8443", " 10.0.0.2:8443", "", "https://10.0.0.2:8443", "192.168.1.2:8443"}))
 	require.Equal(t, []string{"https://127.0.0.1:8443"}, gateList("127.0.0.1:8443", nil))
+}
+
+// Local refused and the first fallback refused: concurrent writers must reach
+// the second fallback, within their SDK attempts.
+func TestGateFailoverSkipsDeadTiers(t *testing.T) {
+	peer := newFakeGate(t, &objectStore{objects: map[string][]byte{}})
+	backend, logs := failoverBackend(t, refusedEndpoint(t), refusedEndpoint(t), peer.URL)
+	require.NoError(t, backend.InitReadOnlyCtx(context.Background()))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for w := range 16 {
+		wg.Go(func() {
+			key := fmt.Sprintf("chunks/w%02d", w)
+			if err := backend.WriteKeyCtx(ctx, key, []byte(key)); err != nil {
+				errs <- err
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	require.Equal(t, 2, logs.count(gateRolloverMsg), "want one rollover per dead gate:\n%s", logs.buf.String())
+}
+
+// heldGate holds every PUT of one key until released, longer than the client
+// waits, so the client cannot know if the write landed.
+type heldGate struct {
+	*fakeGate
+	heldKey string
+	release chan struct{}
+}
+
+// A write of a mutable key that may still land on a gate pins the key there:
+// no later write of it may reach another gate until that gate answers.
+func TestGateFailoverMutableKeyPinned(t *testing.T) {
+	store := &objectStore{objects: map[string][]byte{}}
+	peer := newFakeGate(t, store)
+	local := &heldGate{heldKey: "/bucket/vol-failover000001/checkpoints/blocks.live.bin", release: make(chan struct{})}
+	local.fakeGate = &fakeGate{store: store}
+	local.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Path == local.heldKey {
+			select {
+			case <-local.release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		local.serve(w, r)
+	}))
+	t.Cleanup(local.Close)
+
+	backend, _ := failoverBackend(t, local.URL, peer.URL)
+	backend.config.HTTPClient = &http.Client{Timeout: 300 * time.Millisecond}
+	require.NoError(t, backend.InitReadOnlyCtx(context.Background()))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	key := "checkpoints/blocks.live.bin"
+	require.Error(t, backend.WriteKeyCtx(ctx, key, []byte("v1")), "the held write reported success")
+	require.Error(t, backend.WriteKeyCtx(ctx, key, []byte("v2")), "a write of the pinned key went elsewhere")
+	require.Zero(t, peer.requests.Load(), "a write of a pinned key reached the peer")
+
+	close(local.release)
+	require.NoError(t, backend.WriteKeyCtx(ctx, key, []byte("v3")))
+	got, err := backend.ReadKeyCtx(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, "v3", string(got))
+}
+
+// A gate that sends headers and part of a body, then stops answering
+// anything: the read must complete from the next gate.
+func TestGateFailoverStalledReadBody(t *testing.T) {
+	store := &objectStore{objects: map[string][]byte{}}
+	want := bytes.Repeat([]byte("abcdefgh"), 64<<10)
+	store.objects["bucket/vol-failover000001/chunks/body"] = want
+	peer := newFakeGate(t, store)
+
+	frozen := make(chan struct{})
+	var once sync.Once
+	stop := make(chan struct{})
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-frozen:
+			<-stop
+			return
+		default:
+		}
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprint(len(want)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(want[:len(want)/2])
+		w.(http.Flusher).Flush()
+		once.Do(func() { close(frozen) })
+		<-stop
+	}))
+	t.Cleanup(local.Close)
+	t.Cleanup(func() { close(stop) })
+
+	backend, _ := failoverBackend(t, local.URL, peer.URL)
+	require.NoError(t, backend.InitReadOnlyCtx(context.Background()))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	got, err := backend.ReadKeyCtx(ctx, "chunks/body")
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
+// tlsGate serves a fakeGate over TLS with a certificate whose only SAN is
+// 127.0.0.1, issued by ca.
+func tlsGate(t *testing.T, store *objectStore, ca *x509.Certificate, caKey *ecdsa.PrivateKey) *fakeGate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: "gate"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca, &key.PublicKey, caKey)
+	require.NoError(t, err)
+	g := &fakeGate{store: store}
+	g.Server = httptest.NewUnstartedServer(http.HandlerFunc(g.serve))
+	g.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	g.StartTLS()
+	t.Cleanup(g.Close)
+	return g
+}
+
+// With ordinary verification against the issuing CA, a gate whose
+// certificate does not name the dialled address is skipped for the next one.
+func TestGateFailoverVerifiesPeerCertificates(t *testing.T) {
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test formation CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	ca, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+
+	store := &objectStore{objects: map[string][]byte{}}
+	misnamed := tlsGate(t, store, ca, caKey)
+	good := tlsGate(t, store, ca, caKey)
+	localhostURL := strings.Replace(misnamed.URL, "127.0.0.1", "localhost", 1)
+	refused := strings.Replace(refusedEndpoint(t), "http://", "https://", 1)
+
+	backend, logs := failoverBackend(t, refused, localhostURL, good.URL)
+	tr := newS3Transport(false)
+	tr.TLSClientConfig.RootCAs = roots
+	backend.config.HTTPClient = &http.Client{Transport: tr}
+	require.NoError(t, backend.InitReadOnlyCtx(context.Background()))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	require.NoError(t, writeAndReadBack(ctx, backend, 3))
+	require.Zero(t, misnamed.requests.Load(), "a gate whose certificate does not name it got a request")
+	require.Positive(t, good.requests.Load())
+	require.Equal(t, 2, logs.count(gateRolloverMsg), "\n%s", logs.buf.String())
 }
