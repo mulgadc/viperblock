@@ -1615,3 +1615,30 @@ func TestGCSnapshotReclaimOffByDefaultAndParsed(t *testing.T) {
 	assert.False(t, gc_snapshot_reclaim)
 	assert.Error(t, p.Config("gc_snapshot_reclaim", "maybe"))
 }
+
+// TestConfigComplete_AcceptsShardWALWithEncryption: a master key and
+// shardwal=true start the plugin; devprod-stress-2-7a failed every launch here.
+func TestConfigComplete_AcceptsShardWALWithEncryption(t *testing.T) {
+	resetPluginConfigState()
+	defer resetPluginConfigState()
+	defer func() { use_shardwal = false }()
+
+	keyFile := filepath.Join(t.TempDir(), "master.key")
+	require.NoError(t, os.WriteFile(keyFile, bytes.Repeat([]byte{0x5a}, 32), 0o600))
+
+	p := &ViperBlockPlugin{}
+	require.NoError(t, p.Config("encryption_key_file", keyFile))
+	require.NoError(t, p.Config("shardwal", "true"))
+	size = 1
+	volume = "vol-1"
+	bucket = "bucket-1"
+	region = "region-1"
+	access_key = "argv-access-key"
+	secret_key = "argv-secret-key"
+	base_dir = "/data"
+	host = "localhost:9000"
+
+	require.NoError(t, p.ConfigComplete())
+	assert.NotNil(t, loadedMasterKey)
+	assert.True(t, use_shardwal)
+}

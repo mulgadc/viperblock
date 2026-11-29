@@ -485,6 +485,7 @@ type VB struct {
 	// not read by another's chunk uploader.
 	afterTakeConsolidatedWALs func()
 	beforeChunkMap            func()
+	beforeShardRetire         func()
 
 	// statePersistedSeqNum is the SeqNum carried by the last VBState that
 	// reached both the local file and the backend. It lets the drain skip its
@@ -1074,6 +1075,7 @@ type WALShard struct {
 	syncMu  sync.Mutex
 	mu      sync.RWMutex
 	shardID int
+	owner   *ShardedWAL
 }
 
 // ShardedWAL splits the WAL into NumShards parallel files.
@@ -1084,6 +1086,34 @@ type ShardedWAL struct {
 	WallNum  atomic.Uint64
 	BaseDir  string
 	WALMagic [4]byte
+
+	// Test hooks for the shard file calls; nil uses the os call.
+	appendFile   func(*os.File, []byte) (int, error)
+	truncateFile func(*os.File, int64) error
+	syncFile     func(*os.File) error
+	createFile   func(string) (*os.File, error)
+	syncDir      func(string) error
+}
+
+func (sw *ShardedWAL) write(f *os.File, b []byte) (int, error) {
+	if sw.appendFile != nil {
+		return sw.appendFile(f, b)
+	}
+	return f.Write(b)
+}
+
+func (sw *ShardedWAL) sync(f *os.File) error {
+	if sw.syncFile != nil {
+		return sw.syncFile(f)
+	}
+	return f.Sync()
+}
+
+func (sw *ShardedWAL) create(name string) (*os.File, error) {
+	if sw.createFile != nil {
+		return sw.createFile(name)
+	}
+	return os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0600)
 }
 
 type VolumeConfig struct {
@@ -1953,7 +1983,7 @@ func (s *WALShard) sync() error {
 	if s.DB == nil {
 		return nil
 	}
-	if err := s.DB.Sync(); err != nil {
+	if err := s.owner.sync(s.DB); err != nil {
 		s.dirty.Store(true)
 		return err
 	}
@@ -2074,7 +2104,7 @@ func NewShardedWAL(baseDir string, magic [4]byte) *ShardedWAL {
 		WALMagic: magic,
 	}
 	for i := range NumShards {
-		sw.Shards[i] = &WALShard{shardID: i}
+		sw.Shards[i] = &WALShard{shardID: i, owner: sw}
 	}
 	return sw
 }
@@ -2102,7 +2132,7 @@ func (vb *VB) OpenShardedWAL() error {
 			return fmt.Errorf("failed to create shard directory %d: %w", i, err)
 		}
 
-		file, err := os.OpenFile(filename, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0600)
+		file, err := sw.create(filename)
 		if err != nil {
 			shard.mu.Unlock()
 			// Close any shards we already opened
@@ -2119,7 +2149,7 @@ func (vb *VB) OpenShardedWAL() error {
 			return fmt.Errorf("failed to open shard %d: %w", i, err)
 		}
 
-		if _, err := file.Write(header); err != nil {
+		if _, err := sw.write(file, header); err != nil {
 			if cerr := file.Close(); cerr != nil {
 				vb.logger().Warn("failed to close shard file during cleanup", "shard", i, "error", cerr)
 			}
@@ -3029,6 +3059,9 @@ func (vb *VB) flushShards(flushBlocks []Block, appendBlock func(Block) error) er
 		}
 	}
 
+	if vb.beforeShardRetire != nil {
+		vb.beforeShardRetire()
+	}
 	vb.retireFlushed(completed, allFlushed)
 
 	if firstErr != nil {
@@ -3181,7 +3214,7 @@ func (vb *VB) WriteShardedWAL(block Block) error {
 	copy(record[28:], block.Data)
 
 	shard.mu.Lock()
-	n, err := shard.DB.Write(record)
+	n, err := sw.write(shard.DB, record)
 	shard.dirty.Store(true)
 	shard.mu.Unlock()
 
@@ -3540,7 +3573,7 @@ func (vb *VB) WriteShardedWALToChunkCtx(ctx context.Context, force bool) error {
 	for i := range NumShards {
 		shard := sw.Shards[i]
 		if shard.DB != nil {
-			if err := shard.DB.Sync(); err != nil {
+			if err := sw.sync(shard.DB); err != nil {
 				vb.logger().Warn("failed to sync shard WAL", "shard", i, "error", err)
 			}
 			if err := shard.DB.Close(); err != nil {
@@ -3566,7 +3599,7 @@ func (vb *VB) WriteShardedWALToChunkCtx(ctx context.Context, force bool) error {
 			return fmt.Errorf("failed to create next shard directory %d: %w", i, err)
 		}
 
-		file, err := os.OpenFile(filename, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0600)
+		file, err := sw.create(filename)
 		if err != nil {
 			// Unlock all shards before returning
 			for j := range NumShards {
@@ -3574,7 +3607,7 @@ func (vb *VB) WriteShardedWALToChunkCtx(ctx context.Context, force bool) error {
 			}
 			return fmt.Errorf("failed to open next shard %d: %w", i, err)
 		}
-		if _, err := file.Write(header); err != nil {
+		if _, err := sw.write(file, header); err != nil {
 			if cerr := file.Close(); cerr != nil {
 				vb.logger().Warn("failed to close shard file during cleanup", "shard", i, "error", cerr)
 			}
