@@ -104,7 +104,7 @@ func TestShardedFlushReportsACleanPoisonedShard(t *testing.T) {
 	synced := make(chan error, 1)
 	sw.truncateFile = func(*os.File, int64) error {
 		go func() { synced <- shard.sync() }()
-		require.Eventually(t, func() bool { return !shard.dirty.Load() }, 5*time.Second, time.Millisecond)
+		assert.Eventually(t, func() bool { return !shard.dirty.Load() }, 5*time.Second, time.Millisecond)
 		return errors.New("injected truncate failure")
 	}
 	writeBlock(t, vb, 16, sentinelBlock(16))
