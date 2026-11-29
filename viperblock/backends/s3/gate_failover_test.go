@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,7 @@ type objectStore struct {
 // serving, answering 502, and answering slowly.
 type fakeGate struct {
 	*httptest.Server
+
 	store    *objectStore
 	requests atomic.Int64
 	mode     atomic.Int32
@@ -337,6 +339,7 @@ func TestGateFailoverSkipsDeadTiers(t *testing.T) {
 // waits, so the client cannot know if the write landed.
 type heldGate struct {
 	*fakeGate
+
 	heldKey string
 	release chan struct{}
 }
@@ -400,7 +403,7 @@ func TestGateFailoverStalledReadBody(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		w.Header().Set("Content-Length", fmt.Sprint(len(want)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(want)))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(want[:len(want)/2])
 		w.(http.Flusher).Flush()
