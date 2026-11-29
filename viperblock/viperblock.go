@@ -27,6 +27,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1120,7 +1121,7 @@ func (sw *ShardedWAL) create(name string) (*os.File, error) {
 	if sw.createFile != nil {
 		return sw.createFile(name)
 	}
-	return os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0600)
+	return os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_APPEND|os.O_RDWR, 0600)
 }
 
 func (sw *ShardedWAL) truncate(f *os.File, size int64) error {
@@ -1130,36 +1131,30 @@ func (sw *ShardedWAL) truncate(f *os.File, size int64) error {
 	return f.Truncate(size)
 }
 
-// mkdirDurable creates dir and any missing parents, then syncs dir and the
-// parent of every directory it created, so each new entry survives power loss.
+// mkdirDurable creates dir and any missing parents, then syncs dir, every
+// ancestor up to and including the WAL base, and the base's parent, so no
+// entry on the path to a shard file can be lost to a power cut.
 func (sw *ShardedWAL) mkdirDurable(dir string) error {
 	dir = filepath.Clean(dir)
-	var created []string
-	for d := dir; ; {
-		if _, err := os.Stat(d); err == nil {
-			break
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		created = append(created, d)
-		parent := filepath.Dir(d)
-		if parent == d {
-			break
-		}
-		d = parent
-	}
 	if err := os.MkdirAll(dir, 0750); err != nil {
 		return err
 	}
-	for _, d := range slices.Concat([]string{dir}, created) {
-		if d != dir {
-			d = filepath.Dir(d)
-		}
+	base := filepath.Clean(sw.BaseDir)
+	for d := dir; ; {
 		if err := sw.syncDirEntry(d); err != nil {
 			return fmt.Errorf("sync WAL directory %s: %w", d, err)
 		}
+		parent := filepath.Dir(d)
+		if d == base || parent == d || !strings.HasPrefix(d, base) {
+			return nil
+		}
+		d = parent
+		if d == base {
+			if err := sw.syncDirEntry(filepath.Dir(base)); err != nil {
+				return fmt.Errorf("sync WAL directory %s: %w", filepath.Dir(base), err)
+			}
+		}
 	}
-	return nil
 }
 
 func (sw *ShardedWAL) syncDirEntry(dir string) error {
@@ -2250,12 +2245,17 @@ func (vb *VB) createShardGeneration(walNum uint64) (files [NumShards]*os.File, s
 		return files, sizes, fmt.Errorf("create shard directory: %w", err)
 	}
 	for i := range NumShards {
-		_, statErr := os.Stat(path(i))
-		created[i] = errors.Is(statErr, fs.ErrNotExist)
 		f, oerr := sw.create(path(i))
+		if errors.Is(oerr, fs.ErrExist) {
+			if rerr := removeEmptyShard(path(i), int64(len(header))); rerr != nil {
+				return files, sizes, rerr
+			}
+			f, oerr = sw.create(path(i))
+		}
 		if oerr != nil {
 			return files, sizes, fmt.Errorf("failed to open shard %d: %w", i, oerr)
 		}
+		created[i] = true
 		files[i] = f
 		n, werr := sw.write(f, header)
 		if werr == nil && n != len(header) {
@@ -2274,6 +2274,22 @@ func (vb *VB) createShardGeneration(walNum uint64) (files [NumShards]*os.File, s
 		return files, sizes, fmt.Errorf("sync shard directory: %w", err)
 	}
 	return files, sizes, nil
+}
+
+// removeEmptyShard clears a shard file an earlier attempt left behind. A file
+// longer than a header may hold acknowledged records, so it is refused.
+func removeEmptyShard(name string, headerLen int64) error {
+	info, err := os.Stat(name)
+	if err != nil {
+		return fmt.Errorf("stat leftover shard %s: %w", name, err)
+	}
+	if info.Size() > headerLen {
+		return fmt.Errorf("leftover shard %s holds %d bytes of records", name, info.Size()-headerLen)
+	}
+	if err := os.Remove(name); err != nil {
+		return fmt.Errorf("remove leftover shard %s: %w", name, err)
+	}
+	return nil
 }
 
 // rotateShardedWAL makes the current generation durable, builds the next one

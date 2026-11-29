@@ -21,8 +21,18 @@ func BenchmarkBufferedWALFlush(b *testing.B) {
 		{256, 1},
 		{64, 16},
 	} {
-		b.Run(fmt.Sprintf("records=%d/callers=%d", workload.records, workload.callers), func(b *testing.B) {
-			vb := setupBenchVB(b, false)
+	  for _, arm := range []struct{ sharded, enc bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		name := fmt.Sprintf("records=%d/callers=%d", workload.records, workload.callers)
+		if arm.sharded || arm.enc {
+			name = fmt.Sprintf("enc=%v/sharded=%v/%s", arm.enc, arm.sharded, name)
+		}
+		b.Run(name, func(b *testing.B) {
+			var vb *VB
+			if arm.sharded || arm.enc {
+				vb = benchWALVB(b, arm.sharded, arm.enc)
+			} else {
+				vb = setupBenchVB(b, false)
+			}
 			vb.StopChunkUploader()
 			b.Cleanup(func() {
 				for _, f := range vb.WAL.DB {
@@ -65,5 +75,6 @@ func BenchmarkBufferedWALFlush(b *testing.B) {
 			slices.Sort(latencies)
 			b.ReportMetric(float64(latencies[(len(latencies)-1)*99/100].Nanoseconds()), "cycle-p99-ns")
 		})
+	  }
 	}
 }

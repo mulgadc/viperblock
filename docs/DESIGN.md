@@ -306,6 +306,12 @@ The sharded WAL reduces write contention by splitting the WAL into 16 independen
 
 During consolidation, `WriteShardedWALToChunk()` reads all 16 shards, merges them, deduplicates by sequence number, and produces unified chunk files identical to the single-file WAL path.
 
+A shard record is the single-file WAL record (`VBWE`, AEAD-sealed, on an encrypted volume; `VBWL` with a CRC32 otherwise), and drain and recovery decode both with the same reader. Three rules keep an acknowledged write recoverable:
+
+- **Torn append.** A short or failed shard append is truncated back to the last record boundary. If the truncate fails, the shard refuses every later append and every flush.
+- **Rotation.** Rotation holds the flush lock, syncs every shard of the current generation, creates and headers every file of the next one (exclusively; a leftover file that holds records fails the rotation), syncs the directory path up to the WAL base, and only then swaps the generation in. Any failure leaves the current generation installed.
+- **Encrypted volumes.** The `ShardedWAL` flag is never persisted for an encrypted volume, and a persisted one is ignored, so the plugin's `shardwal` setting is the only choice. **Rollback:** before an older build starts on a host, set `shardwal = false` and reopen each volume once with this build, which replays the shards into chunks.
+
 ---
 
 # 7. Chunk Storage
@@ -713,7 +719,7 @@ An LRU cache (`github.com/hashicorp/golang-lru`) stores clean blocks read from t
 |--------|-------|-------|-------|
 | Chunk data (plaintext) | `0x56 0x42 0x43 0x48` | `VBCH` | Pre-encryption layout |
 | Chunk data (encrypted) | `0x56 0x42 0x43 0x45` | `VBCE` | AES-256-GCM sealed per block, see §18 |
-| WAL data (plaintext) | `0x56 0x42 0x57 0x4C` | `VBWL` | Pre-encryption layout; sharded WAL retains this |
+| WAL data (plaintext) | `0x56 0x42 0x57 0x4C` | `VBWL` | Unencrypted volumes, single-file and sharded WAL |
 | WAL data (encrypted) | `0x56 0x42 0x57 0x45` | `VBWE` | AES-256-GCM sealed per record (single-file WAL only) |
 | Block mapping WAL | `0x56 0x42 0x57 0x42` | `VBWB` | Plaintext + CRC32 in both modes (metadata, not FCI) |
 
@@ -801,7 +807,7 @@ Viperblock seals every byte of FCI to its live code paths under AES-256-GCM usin
 
 ## Scope
 
-In scope: single-file WAL, chunk write/read, `VBState` / `SnapshotState` metadata HMAC. The encryption-enabled `Open` refuses `UseShardedWAL=true`; the sharded path stays plaintext until a follow-up bead lifts the gate. `WriteBlockWAL` (the block-to-object streaming path) is a dead stub and is not encrypted. The block-to-object checkpoint stays plaintext (it is metadata, not FCI).
+In scope: the single-file and the sharded WAL, chunk write/read, `VBState` / `SnapshotState` metadata HMAC. A shard record is the single-file `VBWE` record, sealed with the same nonce `(SeqNum, VolumeUUID, 0x01)` and AAD; SeqNum is one counter per volume, so records in different shards never share a nonce. `WriteBlockWAL` (the block-to-object streaming path) is a dead stub and is not encrypted. The block-to-object checkpoint stays plaintext (it is metadata, not FCI).
 
 ## Master key
 
@@ -881,7 +887,7 @@ Rollback protection composes with the existing `LoadState` tie-break (highest `S
 
 **In scope:** confidentiality of guest block data against an attacker reading raw chunk files on the backend or raw WAL files on local NVMe; integrity/authenticity of WAL records and chunk blocks against an attacker who can modify them in place; cross-volume metadata pivot (a `VBState` or `SnapshotState` blob authentic for volume B spliced into volume A's location); within-volume positional shuffle; in-place rollback.
 
-**Out of scope:** compromise of a running viperblock host with the master key resident in memory; per-volume cryptographic erase (envelope encryption is the follow-up); migration of existing unencrypted volumes (hard cutover); encryption of the block-to-object checkpoint (metadata, not FCI); encryption of `VBState`/`SnapshotState` JSON itself (HMAC only — operators must still be able to `cat config.json`); the sharded WAL path; inbound NBD authentication.
+**Out of scope:** compromise of a running viperblock host with the master key resident in memory; per-volume cryptographic erase (envelope encryption is the follow-up); migration of existing unencrypted volumes (hard cutover); encryption of the block-to-object checkpoint (metadata, not FCI); encryption of `VBState`/`SnapshotState` JSON itself (HMAC only — operators must still be able to `cat config.json`); inbound NBD authentication.
 
 ## Migration
 

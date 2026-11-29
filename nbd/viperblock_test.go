@@ -1642,3 +1642,39 @@ func TestConfigComplete_AcceptsShardWALWithEncryption(t *testing.T) {
 	assert.NotNil(t, loadedMasterKey)
 	assert.True(t, use_shardwal)
 }
+
+// TestShardedEncryptedFlushReportsAFailedShard: on an encrypted volume with the
+// sharded WAL, a guest FLUSH fails while the shard holding its write cannot
+// take it, and succeeds once it can. The plugin has no can_fua, so nbdkit
+// answers a FUA write with PWrite then Flush, which this sequence covers.
+func TestShardedEncryptedFlushReportsAFailedShard(t *testing.T) {
+	raw := bytes.Repeat([]byte{0x67}, masterkey.MasterKeySize)
+	aead, err := masterkey.NewAEAD(raw)
+	require.NoError(t, err)
+	vb := newWriteBufferVolume(t, t.TempDir(), 1, &masterkey.Key{AEAD: aead, Fingerprint: masterkey.Fingerprint(raw)})
+	t.Cleanup(vb.Detach)
+	require.NoError(t, vb.InitMapDeltaCtx(context.Background(), true))
+	require.NoError(t, vb.SaveState())
+	vb.UseShardedWAL = true
+	vb.ShardedWAL = viperblock.NewShardedWAL(vb.WAL.BaseDir, vb.WAL.WALMagic)
+	vb.ShardedWAL.WallNum.Store(vb.WAL.WallNum.Add(1))
+	require.NoError(t, vb.OpenShardedWAL())
+	conn := &ViperBlockConnection{vb: vb}
+
+	shard := vb.ShardedWAL.Shards[0]
+	good := shard.DB
+	closed, err := os.OpenFile(good.Name(), os.O_WRONLY|os.O_APPEND, 0)
+	require.NoError(t, err)
+	require.NoError(t, closed.Close())
+
+	data := bytes.Repeat([]byte{0x71}, 4096)
+	require.NoError(t, conn.PWrite(data, 0, 0))
+	shard.DB = closed
+	require.Error(t, conn.Flush(0), "FLUSH must fail while its shard cannot take the write")
+
+	shard.DB = good
+	require.NoError(t, conn.Flush(0))
+	got, err := vb.ReadAt(0, 4096)
+	require.NoError(t, err)
+	require.Equal(t, data, got)
+}

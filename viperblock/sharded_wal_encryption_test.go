@@ -249,21 +249,102 @@ func TestShardedWAL_RotationKeepsGenerationOnFailure(t *testing.T) {
 				before := vb.ShardedWAL.WallNum.Load()
 				require.Error(t, vb.WriteShardedWALToChunk(true), "rotation must report the fault")
 				assert.Equal(t, before, vb.ShardedWAL.WallNum.Load(), "a failed rotation must not advance the generation")
-				armed.Store(false)
 
+				// A flush while the fault holds: a failing sync must fail it; the
+				// other faults leave the old generation installed and syncable.
 				writeBlock(t, vb, 1, sentinelBlock(1))
-				require.NoError(t, vb.Flush(), "the old generation must still take writes")
+				if fault == "sync" {
+					require.Error(t, vb.Flush(), "a flush must not succeed while its shard cannot sync")
+				} else {
+					require.NoError(t, vb.Flush(), "the old generation must still take writes")
+				}
+				armed.Store(false)
+				require.NoError(t, vb.Flush())
 				require.NoError(t, vb.WriteShardedWALToChunk(true), "the retry must drain")
 				writeBlock(t, vb, 2, sentinelBlock(2))
 				require.NoError(t, vb.Flush())
 
-				crash(vb)
-				vb = e.reopen(t, true)
-				for b := range uint64(3) {
-					requireBlock(t, vb, b, sentinelBlock(byte(b)))
+				for _, stop := range []string{"close", "crash"} {
+					if stop == "close" {
+						require.NoError(t, vb.Close(), "a clean close must keep every acknowledged block")
+					} else {
+						crash(vb)
+					}
+					vb = e.reopen(t, true)
+					for b := range uint64(3) {
+						requireBlock(t, vb, b, sentinelBlock(byte(b)))
+					}
 				}
 			})
 		}
+	}
+}
+
+// TestShardedWAL_DirSyncCoversThePathToTheWALBase: every directory from a
+// shard's own up to the WAL base, and the base's parent, is synced, on a WAL
+// base apart from the volume's, and a retry after a failed ancestor sync
+// syncs the whole path again.
+func TestShardedWAL_DirSyncCoversThePathToTheWALBase(t *testing.T) {
+	_, vb := newShardEnv(t, nil)
+	walBase := filepath.Join(t.TempDir(), "wal-device", "wal")
+	vb.ShardedWAL = NewShardedWAL(walBase, vb.WAL.WALMagic)
+	var synced []string
+	failAt := filepath.Clean(walBase)
+	vb.ShardedWAL.syncDir = func(d string) error {
+		synced = append(synced, d)
+		if d == failAt {
+			return errors.New("injected ancestor sync failure")
+		}
+		return nil
+	}
+	require.Error(t, vb.OpenShardedWAL(), "a failed ancestor sync must fail the open")
+
+	failAt, synced = "", nil
+	require.NoError(t, vb.OpenShardedWAL())
+	chunks := filepath.Dir(filepath.Join(walBase, types.GetShardedWALPath(vb.GetVolume(), 0, 0)))
+	for d := chunks; ; d = filepath.Dir(d) {
+		assert.Contains(t, synced, d)
+		if d == walBase {
+			break
+		}
+	}
+	assert.Contains(t, synced, filepath.Dir(walBase), "the WAL base's own entry must be synced")
+}
+
+// TestShardedWAL_RotationRefusesALeftoverShardWithRecords: an empty or
+// header-only shard left by an earlier attempt is replaced; one that holds
+// records fails the rotation and keeps the current generation.
+func TestShardedWAL_RotationRefusesALeftoverShardWithRecords(t *testing.T) {
+	for _, records := range []bool{false, true} {
+		t.Run(fmt.Sprintf("records=%v", records), func(t *testing.T) {
+			e, vb := newShardEnv(t, nil)
+			writeBlock(t, vb, 0, sentinelBlock(0))
+			require.NoError(t, vb.Flush())
+
+			next := vb.ShardedWAL.WallNum.Load() + 1
+			leftover := filepath.Join(vb.ShardedWAL.BaseDir, types.GetShardedWALPath(vb.GetVolume(), next, 5))
+			content := vb.WALHeader()
+			if records {
+				content = append(content, sentinelBlock(9)[:100]...)
+			}
+			require.NoError(t, os.WriteFile(leftover, content, 0o600))
+
+			before := vb.ShardedWAL.WallNum.Load()
+			err := vb.WriteShardedWALToChunk(true)
+			if !records {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Equal(t, before, vb.ShardedWAL.WallNum.Load())
+			writeBlock(t, vb, 1, sentinelBlock(1))
+			require.NoError(t, vb.Flush(), "the current generation must still take writes")
+			crash(vb)
+			require.NoError(t, os.Remove(leftover))
+			vb = e.reopen(t, true)
+			requireBlock(t, vb, 0, sentinelBlock(0))
+			requireBlock(t, vb, 1, sentinelBlock(1))
+		})
 	}
 }
 
