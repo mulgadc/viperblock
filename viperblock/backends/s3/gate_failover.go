@@ -79,7 +79,7 @@ func gateList(host string, fallbacks []string) []string {
 		}
 		e := normalizeEndpoint(h)
 		u, err := url.Parse(e)
-		if err != nil || u.User != nil || u.RawQuery != "" || u.Host == "" {
+		if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") != "" || u.Host == "" {
 			continue
 		}
 		if scheme == "" {
@@ -164,35 +164,64 @@ func (s *gateSet) firstUpLocked() int {
 	return 0
 }
 
-// route picks the gate for one try and starts a recovery probe of any more
-// preferred gate that is down and due.
-func (s *gateSet) route(key string, mutable bool) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if mutable {
-		if g, ok := s.pins[key]; ok {
-			return g
-		}
+// gateTries is how many tries one request may send to gate.
+func gateTries(gate int) int {
+	if gate == 0 {
+		return preferredGateTries
 	}
-	chosen := s.firstUpLocked()
-	allDown := s.gates[chosen].down
-	now := time.Now()
-	for i, g := range s.gates {
-		if (i < chosen || allDown) && g.down && !g.probing && !now.Before(g.nextProbe) {
-			g.probing = true
-			go s.runProbe(i)
-		}
-	}
-	return chosen
+	return 1
 }
 
-func (s *gateSet) begin(gate int, cancel context.CancelCauseFunc, replayable bool) *gateAttempt {
+// start picks the gate for one try and registers the attempt under one lock,
+// so a gate marked down after the pick still cancels it. It skips gates the
+// request has used up and probes any more preferred gate that is down and due.
+func (s *gateSet) start(key string, mutable bool, tries map[int]int, cancel context.CancelCauseFunc, replayable bool) *gateAttempt {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a := &gateAttempt{gate: gate, started: time.Now(), cancel: cancel, replayable: replayable}
-	s.gates[gate].inflight[a] = struct{}{}
+	chosen := -1
+	if g, ok := s.pins[key]; mutable && ok {
+		if tries[g] < gateTries(g) {
+			chosen = g
+		}
+	} else {
+		chosen = s.pickLocked(tries)
+		first := s.firstUpLocked()
+		allDown := s.gates[first].down
+		now := time.Now()
+		for i, g := range s.gates {
+			if (i < first || allDown) && g.down && !g.probing && !now.Before(g.nextProbe) {
+				g.probing = true
+				go s.runProbe(i)
+			}
+		}
+	}
+	if chosen < 0 {
+		return nil
+	}
+	tries[chosen]++
+	a := &gateAttempt{gate: chosen, started: time.Now(), cancel: cancel, replayable: replayable}
+	s.gates[chosen].inflight[a] = struct{}{}
 	a.timer = time.AfterFunc(s.timing.stallAfter, func() { s.checkStall(a) })
 	return a
+}
+
+// pickLocked is the first up gate with tries left, or the preferred gate when
+// every gate is down and it has tries left; -1 means the request is done.
+func (s *gateSet) pickLocked(tries map[int]int) int {
+	allDown := true
+	for i, g := range s.gates {
+		if g.down {
+			continue
+		}
+		allDown = false
+		if tries[i] < gateTries(i) {
+			return i
+		}
+	}
+	if allDown && tries[0] < gateTries(0) {
+		return 0
+	}
+	return -1
 }
 
 // end records an attempt's outcome. answered means the gate gave an HTTP
@@ -234,11 +263,7 @@ func (s *gateSet) failed(gate int, reason error) {
 		return
 	}
 	g.fails++
-	limit := 1
-	if gate == 0 {
-		limit = preferredGateTries
-	}
-	if g.fails >= limit {
+	if g.fails >= gateTries(gate) {
 		s.markDownLocked(gate, reason.Error())
 	}
 }
@@ -410,19 +435,19 @@ func (s *gateSet) HandleFinalize(ctx context.Context, in middleware.FinalizeInpu
 		err error
 	)
 	for {
-		gate := s.route(key, mutable)
-		limit := 1
-		if gate == 0 {
-			limit = preferredGateTries
-		}
-		if tries[gate] >= limit {
+		actx, cancel := context.WithCancelCause(ctx)
+		a := s.start(key, mutable, tries, cancel, replayable)
+		if a == nil {
+			cancel(nil)
 			return out, md, err
 		}
-		tries[gate]++
+		gate := a.gate
 
 		attemptReq := req.Clone()
 		if err != nil {
 			if rerr := attemptReq.RewindStream(); rerr != nil {
+				s.end(a, false, false, op)
+				cancel(nil)
 				return out, md, err
 			}
 		}
@@ -430,7 +455,8 @@ func (s *gateSet) HandleFinalize(ctx context.Context, in middleware.FinalizeInpu
 		attemptIn.Request = attemptReq
 
 		var answered bool
-		out, md, answered, err = s.attempt(ctx, gate, attemptIn, next, replayable, op)
+		out, md, answered, err = s.attempt(actx, a, attemptIn, next, op)
+		cancel(nil)
 		if err == nil || answered {
 			if mutable {
 				s.unpin(key, gate)
@@ -452,16 +478,12 @@ func (s *gateSet) HandleFinalize(ctx context.Context, in middleware.FinalizeInpu
 	}
 }
 
-// attempt sends one try to gate. A GetObject body is read inside the try, so
-// a gate that stops mid-body is covered by the stall watch.
-func (s *gateSet) attempt(ctx context.Context, gate int, in middleware.FinalizeInput, next middleware.FinalizeHandler,
-	replayable bool, op string,
+// attempt sends the registered try a. A GetObject body is read inside the try,
+// so a gate that stops mid-body is covered by the stall watch.
+func (s *gateSet) attempt(actx context.Context, a *gateAttempt, in middleware.FinalizeInput, next middleware.FinalizeHandler,
+	op string,
 ) (middleware.FinalizeOutput, middleware.Metadata, bool, error) {
-	actx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	a := s.begin(gate, cancel, replayable)
-
-	out, md, err := next.HandleFinalize(context.WithValue(actx, gateKey{}, gate), in)
+	out, md, err := next.HandleFinalize(context.WithValue(actx, gateKey{}, a.gate), in)
 	if err == nil && op == "GetObject" {
 		if res, ok := out.Result.(*s3.GetObjectOutput); ok && res.Body != nil {
 			data, rerr := io.ReadAll(res.Body)

@@ -626,7 +626,7 @@ func TestGateFailoverStallAfterOverlappingCompletion(t *testing.T) {
 func TestGateListRefusesSchemeDowngrade(t *testing.T) {
 	require.Equal(t,
 		[]string{"https://10.0.0.1:8443", "https://10.0.0.2:8443"},
-		gateList("10.0.0.1:8443", []string{"http://10.0.0.3:8443", "10.0.0.2:8443", "https://user:pw@10.0.0.4:8443", "https://10.0.0.5:8443/?x=1"}))
+		gateList("10.0.0.1:8443", []string{"http://10.0.0.3:8443", "10.0.0.2:8443", "https://user:pw@10.0.0.4:8443", "https://10.0.0.5:8443/?x=1", "https://10.0.0.6:8443/token", "https://10.0.0.7:8443#token"}))
 }
 
 // The body a gate attempt read reaches the caller without a second copy.
@@ -638,4 +638,54 @@ func TestReadBodyReusesBufferedBytes(t *testing.T) {
 	got, err = readBody(strings.NewReader("plain"))
 	require.NoError(t, err)
 	require.Equal(t, "plain", string(got))
+}
+
+func testGateSet(endpoints ...string) *gateSet {
+	s := newGateSet("vol-failover000001", endpoints, fastGateTiming, func() *slog.Logger { return slog.New(slog.DiscardHandler) })
+	s.probe = func(context.Context) error { return nil }
+	return s
+}
+
+// Another request's answer between this request's two local failures resets
+// the local count; this request must still go to the peer, not stop.
+func TestGateFailoverExhaustedLocalGoesToPeer(t *testing.T) {
+	s := testGateSet("https://10.0.0.1:8443", "https://10.0.0.2:8443")
+	mine, other := map[int]int{}, map[int]int{}
+	refused := fmt.Errorf("connection refused")
+
+	a := s.start("k", false, mine, func(error) {}, true)
+	require.Equal(t, 0, a.gate)
+	s.end(a, false, false, "GetObject")
+	s.failed(0, refused)
+
+	b := s.start("k2", false, other, func(error) {}, true)
+	require.Equal(t, 0, b.gate)
+	s.end(b, true, true, "GetObject")
+
+	a = s.start("k", false, mine, func(error) {}, true)
+	require.Equal(t, 0, a.gate)
+	s.end(a, false, false, "GetObject")
+	s.failed(0, refused)
+	require.False(t, s.gates[0].down, "the reset count leaves the local gate up")
+
+	a = s.start("k", false, mine, func(error) {}, true)
+	require.NotNil(t, a, "the request stopped with a healthy peer left")
+	require.Equal(t, 1, a.gate)
+	s.end(a, true, true, "GetObject")
+	require.Nil(t, s.start("k", false, mine, func(error) {}, true), "every gate used up ends the request")
+}
+
+// A try registered when its gate is picked is cancelled when that gate goes
+// down before the request is sent.
+func TestGateFailoverDownAfterPickCancelsTry(t *testing.T) {
+	s := testGateSet("https://10.0.0.1:8443", "https://10.0.0.2:8443")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	a := s.start("k", false, map[int]int{}, cancel, true)
+	require.Equal(t, 0, a.gate)
+
+	s.failed(0, fmt.Errorf("refused"))
+	s.failed(0, fmt.Errorf("refused"))
+	require.ErrorIs(t, context.Cause(ctx), errGateDown)
+	s.end(a, false, false, "GetObject")
 }
