@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -167,6 +166,12 @@ type S3Config struct {
 
 	Host string
 
+	// FallbackHosts are the other gates, most preferred first. Host stays the
+	// preferred gate; these take traffic only while it does not answer.
+	FallbackHosts []string
+
+	gateTiming gateTiming
+
 	// s3Client is set by InitCtx and read by this backend's own methods. It is
 	// unexported to keep the SDK type out of viperblock's public API.
 	s3Client   *s3.Client
@@ -181,6 +186,9 @@ type S3Backend struct {
 	// header from a PutObject response. Updated by the deserialize middleware
 	// registered in InitCtx; read via NearFull().
 	backendNearFull atomic.Bool
+
+	// gateSet routes requests over the gate list; nil with one gate.
+	gateSet *gateSet
 }
 
 type Backend struct {
@@ -395,7 +403,7 @@ func (backend *Backend) InitReadOnlyCtx(ctx context.Context) error {
 	// HTTP/1.1, which is now the default, the header is honoured and costs a
 	// round trip ahead of every chunk body to guard against a rejection this
 	// backend does not expect.
-	backend.config.s3Client = s3.New(s3.Options{
+	opts := s3.Options{
 		BaseEndpoint:                 aws.String(normalizeEndpoint(backend.config.Host)),
 		UsePathStyle:                 true,
 		ContinueHeaderThresholdBytes: -1,
@@ -410,9 +418,35 @@ func (backend *Backend) InitReadOnlyCtx(ctx context.Context) error {
 				return stack.Deserialize.Add(backend.newPoolPressureMiddleware(), middleware.After)
 			},
 		},
-	})
+	}
+	backend.addGateFailover(&opts)
+	backend.config.s3Client = s3.New(opts)
 
 	return nil
+}
+
+// addGateFailover routes requests over the gate list when the config names
+// fallback gates. Without them the client is exactly the single-gate one.
+func (backend *Backend) addGateFailover(opts *s3.Options) {
+	gates := gateList(backend.config.Host, backend.config.FallbackHosts)
+	if len(gates) < 2 || gates[0] != normalizeEndpoint(backend.config.Host) || !gateFailoverEnabled() {
+		return
+	}
+	set := newGateSet(backend.config.VolumeName, gates, backend.config.gateTiming, func() *slog.Logger { return backend.log })
+	set.probe = func(ctx context.Context) error {
+		_, err := backend.config.s3Client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(backend.config.Bucket)},
+			func(o *s3.Options) { o.RetryMaxAttempts = 1 })
+		if err != nil && classifyGateErr(err) != gateAnswered {
+			return err
+		}
+		return nil
+	}
+	backend.gateSet = set
+	opts.EndpointResolverV2 = &gateResolver{set: set, base: s3.NewDefaultEndpointResolverV2()}
+	opts.APIOptions = append(opts.APIOptions, func(stack *middleware.Stack) error {
+		return stack.Finalize.Insert(set, "Retry", middleware.After)
+	})
+	backend.log.Info("S3 gate failover enabled", "volumeName", backend.config.VolumeName, "gates", gates)
 }
 
 func (backend *Backend) Open(fname string) error {
@@ -477,7 +511,7 @@ func (backend *Backend) readAtKey(ctx context.Context, fileType types.FileType, 
 	}
 	defer textResult.Body.Close()
 
-	res, err := io.ReadAll(textResult.Body)
+	res, err := readBody(textResult.Body)
 	if telemetry.ReadSizeOn() {
 		served = requestedSize(length, len(res))
 	}
@@ -615,7 +649,7 @@ func (backend *Backend) ReadFromCtx(ctx context.Context, volumeName string, file
 	}
 	defer textResult.Body.Close()
 
-	res, err := io.ReadAll(textResult.Body)
+	res, err := readBody(textResult.Body)
 	if telemetry.ReadSizeOn() {
 		telemetry.RecordBackendReadSize(ctx, fileTypeName(fileType), "inherited", volumeName, requestedSize(length, len(res)))
 	}
@@ -878,7 +912,7 @@ func (backend *Backend) ReadKeyCtx(ctx context.Context, key string) (data []byte
 		return nil, classifyReadErr(err)
 	}
 	defer out.Body.Close()
-	data, err = io.ReadAll(out.Body)
+	data, err = readBody(out.Body)
 	if telemetry.ReadSizeOn() {
 		served = len(data)
 	}
