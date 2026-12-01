@@ -782,3 +782,42 @@ func TestReadCacheFailedUnlinkKeepsTheFillOut(t *testing.T) {
 	c.mu.Unlock()
 	require.GreaterOrEqual(t, ReadCacheUsageBytes(c.dir), dirBytes(t, c.dir))
 }
+
+// TestCloseWithUnlinkDebtReachesTheFlush closes a volume whose read cache has
+// failed unlinks pending: close makes no unlink attempt, the final flush and
+// drain complete, and the write reads back after a reopen.
+func TestCloseWithUnlinkDebtReachesTheFlush(t *testing.T) {
+	root := t.TempDir()
+	const vol = "vol-rc-close-debt"
+	vb, backendConfig := newCloseCtxTestVB(t, root, vol)
+	c, err := newReadCache(filepath.Join(t.TempDir(), "rc"), 64<<20)
+	require.NoError(t, err)
+	c.statfs = func(string) (uint64, uint64, error) { return 900 << 30, 1000 << 30, nil }
+	c.start()
+	require.Eventually(t, c.ready.Load, 5*time.Second, time.Millisecond)
+	c.debts = []unlinkDebt{{path: "ab/6b23302d-262144", size: readCacheUnit}, {path: "cd/6b23312d-262144", size: readCacheUnit}}
+	var removals atomic.Int64
+	c.removeFn = func(string) { removals.Add(1) }
+	vb.readCache = c
+
+	want := bytes.Repeat([]byte{0x5A}, int(vb.BlockSize))
+	require.NoError(t, vb.WriteAt(0, bytes.Clone(want)))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, vb.CloseCtx(ctx))
+	require.Zero(t, removals.Load(), "close must not retry the failed unlinks")
+
+	reopened, err := New(&VB{
+		VolumeName: vol, VolumeSize: 64 * 1024 * 1024, BaseDir: vb.BaseDir, WALSyncInterval: -1,
+		Cache: Cache{Config: CacheConfig{Size: 0}},
+	}, FileBackend, backendConfig)
+	require.NoError(t, err)
+	require.NoError(t, reopened.Backend.Init())
+	require.NoError(t, reopened.LoadState())
+	require.NoError(t, reopened.LoadLiveCheckpoint())
+	require.NoError(t, reopened.RecoverLocalWALs())
+	openWALsForReadTest(t, reopened)
+	got, err := reopened.ReadAt(0, uint64(vb.BlockSize))
+	require.NoError(t, err)
+	require.Equal(t, want, got, "the flush before close reached the backend")
+}
