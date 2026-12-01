@@ -462,10 +462,18 @@ func (c *readCache) put(ukey string, data []byte) error {
 	c.mu.Lock()
 	var freeing int64
 	victims := c.evictLocked(func() bool { return c.used-freeing+need > c.capBytes }, &freeing)
-	c.used += need // charged from here until the file is gone
 	c.mu.Unlock()
 	c.unlink(victims)
 	c.countEvicts(len(victims))
+	// Admit the write only if everything still charged (units, writes in
+	// progress and files whose unlink failed) leaves room for it.
+	c.mu.Lock()
+	if c.used+need > c.capBytes {
+		c.mu.Unlock()
+		return errNoHeadroom
+	}
+	c.used += need // charged from here until the file is gone
+	c.mu.Unlock()
 
 	release := func() {
 		c.mu.Lock()
@@ -677,7 +685,7 @@ func (c *readCache) close() string {
 	case <-time.After(readCacheCloseWait):
 		finished = false
 	}
-	c.retryDebts()
+	// Failed unlinks stay charged for the next process; close does not retry them.
 	c.mu.Lock()
 	used, n := c.used, len(c.ents)
 	c.mu.Unlock()

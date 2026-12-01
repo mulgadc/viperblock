@@ -737,3 +737,36 @@ func TestReadCacheCloneReopenAndReplacedSource(t *testing.T) {
 		settle(reopened)
 	}
 }
+
+// TestReadCacheFailedUnlinkKeepsTheFillOut fills a cache at its cap whose
+// oldest unit cannot be removed: the new unit is not written.
+func TestReadCacheFailedUnlinkKeepsTheFillOut(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	c := newTestReadCache(t, 2*readCacheUnit)
+	startReady(t, c)
+	obj := randBytes(t, readCacheUnit)
+	fillAll(t, c, "a", obj, 0, readCacheUnit)
+	fillAll(t, c, "b", obj, 0, readCacheUnit)
+	c.mu.Lock()
+	var dirs []string
+	for _, e := range c.ents {
+		dirs = append(dirs, filepath.Join(c.dir, filepath.Dir(e.path)))
+	}
+	c.mu.Unlock()
+	for _, d := range dirs {
+		require.NoError(t, os.Chmod(d, 0o500))
+		t.Cleanup(func() { _ = os.Chmod(d, 0o700) })
+	}
+	fillAll(t, c, "c", obj, 0, readCacheUnit)
+	_, ok := c.read("c", 0, 10)
+	require.False(t, ok, "no room while the evicted file is still on disk")
+	require.LessOrEqual(t, dirBytes(t, c.dir), c.capBytes)
+
+	// Close leaves the failed unlinks charged and does not retry them.
+	begin := time.Now()
+	c.close()
+	require.Less(t, time.Since(begin), time.Second)
+	require.GreaterOrEqual(t, ReadCacheUsageBytes(c.dir), dirBytes(t, c.dir))
+}
