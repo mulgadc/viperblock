@@ -429,7 +429,10 @@ func BenchmarkReadCacheHit(b *testing.B) {
 	fetch := func(context.Context, uint32) ([]byte, error) { return obj, nil }
 	c.missed("k", 0, 8192, fetch, nil)
 	c.missed("k", 0, 8192, fetch, nil)
-	require.Eventually(b, func() bool { _, ok := c.read("k", 0, 8192); return ok }, 5*time.Second, time.Millisecond)
+	require.Eventually(b, func() bool {
+		_, ok := c.read("k", 0, 8192)
+		return ok
+	}, 5*time.Second, time.Millisecond)
 	b.ResetTimer()
 	for b.Loop() {
 		if _, ok := c.read("k", 4096, 8192); !ok {
@@ -509,7 +512,11 @@ func TestReadCacheFillsOnlyAfterVerifyAndOnlyMatchingBytes(t *testing.T) {
 	fetch := func(context.Context, uint32) ([]byte, error) { return changed, nil }
 	c.missed("k", 0, 8192, fetch, check)
 	c.missed("k", 0, 8192, fetch, check)
-	require.Eventually(t, func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.filling) == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.filling) == 0
+	}, 5*time.Second, time.Millisecond)
 	_, ok = c.read("k", 0, 10)
 	require.False(t, ok)
 }
@@ -521,12 +528,19 @@ func TestReadCacheFillRechecksFreeSpaceAfterTheFetch(t *testing.T) {
 	c.statfs = func(string) (uint64, uint64, error) { return free.Load(), 1000 << 30, nil }
 	startReady(t, c)
 	gate := make(chan struct{})
-	fetch := func(context.Context, uint32) ([]byte, error) { <-gate; return make([]byte, readCacheUnit), nil }
+	fetch := func(context.Context, uint32) ([]byte, error) {
+		<-gate
+		return make([]byte, readCacheUnit), nil
+	}
 	c.missed("k", 0, 10, fetch, nil)
 	c.missed("k", 0, 10, fetch, nil)
 	free.Store(100 << 30) // another writer takes the space while the fetch waits
 	close(gate)
-	require.Eventually(t, func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.filling) == 0 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.filling) == 0
+	}, 5*time.Second, time.Millisecond)
 	_, ok := c.read("k", 0, 10)
 	require.False(t, ok)
 	require.Zero(t, dirBytes(t, c.dir))
@@ -702,7 +716,9 @@ func TestReadCacheCloneReopenAndReplacedSource(t *testing.T) {
 	src.BlocksToObject.mu.RUnlock()
 	require.True(t, ok1 && ok2)
 	require.Zero(t, first.ChunkEpoch, "the source chunk uses an epoch-zero key")
-	path := func(id uint64) string { return filepath.Join(mv.root, types.GetFilePath(types.FileTypeChunk, id, src.VolumeName)) }
+	path := func(id uint64) string {
+		return filepath.Join(mv.root, types.GetFilePath(types.FileTypeChunk, id, src.VolumeName))
+	}
 	b, err := os.ReadFile(path(second.ObjectID))
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(path(first.ObjectID), b, 0o600))

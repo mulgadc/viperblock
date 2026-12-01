@@ -4506,7 +4506,7 @@ func (vb *VB) readChunkVerified(ctx context.Context, volume string, ref types.Ch
 		if unitStart == 0 && (len(unit) < 4 || string(unit[:4]) != "VBCE") {
 			return false
 		}
-		lo, hi := max(offset, unitStart), min(offset+length, unitStart+uint32(len(unit)))
+		lo, hi := max(offset, unitStart), min(offset+length, unitStart+safecast.IntToUint32(len(unit)))
 		return lo >= hi || bytes.Equal(unit[lo-unitStart:hi-unitStart], data[lo-offset:hi-offset])
 	})
 	return nil
