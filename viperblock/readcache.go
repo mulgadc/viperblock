@@ -433,21 +433,14 @@ func (c *readCache) rebuild() {
 		return
 	}
 	defer root.Close()
-	type found struct {
-		ent *readCacheEnt
-		mod time.Time
-	}
-	var all []found
+	var all []scannedUnit
 	for i := range 256 {
 		if c.ctx.Err() != nil {
 			return
 		}
-		sub := fmt.Sprintf("%02x", i)
-		for _, f := range c.scanSub(root, sub) {
-			all = append(all, found{f.ent, f.mod})
-		}
+		all = append(all, c.scanSub(root, fmt.Sprintf("%02x", i))...)
 	}
-	slices.SortFunc(all, func(a, b found) int { return a.mod.Compare(b.mod) })
+	slices.SortFunc(all, func(a, b scannedUnit) int { return a.mod.Compare(b.mod) })
 	c.mu.Lock()
 	for _, f := range all {
 		if c.ents[f.ent.key] != nil {
@@ -501,15 +494,15 @@ func (c *readCache) scanSub(root *os.Root, sub string) []scannedUnit {
 
 // parseUnitName reads the key and size from a unit file name.
 func parseUnitName(name string) (*readCacheEnt, bool) {
-	dash := strings.LastIndexByte(name, '-')
-	if dash < 0 {
+	keyHex, sizeText, ok := strings.Cut(name, "-")
+	if !ok {
 		return nil, false
 	}
-	raw, err := hex.DecodeString(name[:dash])
+	raw, err := hex.DecodeString(keyHex)
 	if err != nil {
 		return nil, false
 	}
-	size, err := strconv.ParseInt(name[dash+1:], 10, 64)
+	size, err := strconv.ParseInt(sizeText, 10, 64)
 	if err != nil || size <= 0 || size > readCacheUnit {
 		return nil, false
 	}
