@@ -87,7 +87,7 @@ type readCache struct {
 	wg        sync.WaitGroup
 	ctx       context.Context
 	cancel    context.CancelFunc
-	rebuildFn func()                // test hook: runs before the rebuild lists the directory
+	rebuildFn func()            // test hook: runs before the rebuild lists the directory
 	removeFn  func(path string) // test hook: sees each unit file removal
 
 	hits, misses, fills, fillBytes, fillDrops, admitSkips, evicts, guardStops, aeadDrops atomic.Int64
