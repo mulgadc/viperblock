@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mulgadc/viperblock/types"
+	"github.com/mulgadc/viperblock/viperblock/backends/s3"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,8 +38,8 @@ func fillAll(t *testing.T, c *readCache, key string, obj []byte, offset, length 
 	fetch := func(_ context.Context, us uint32) ([]byte, error) {
 		return obj[us:min(int(us)+readCacheUnit, len(obj))], nil
 	}
-	c.missed(key, offset, length, fetch)
-	c.missed(key, offset, length, fetch)
+	c.missed(key, offset, length, fetch, nil)
+	c.missed(key, offset, length, fetch, nil)
 	require.Eventually(t, func() bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -60,7 +63,7 @@ func TestReadCacheAdmitsOnSecondMissAndServesRanges(t *testing.T) {
 		return obj[us:min(int(us)+readCacheUnit, len(obj))], nil
 	}
 
-	c.missed("k", 10, 100, fetch)
+	c.missed("k", 10, 100, fetch, nil)
 	require.Eventually(t, func() bool { return c.admitSkips.Load() == 1 }, time.Second, time.Millisecond)
 	_, ok := c.read("k", 10, 100)
 	require.False(t, ok, "a first miss must not fill")
@@ -212,8 +215,8 @@ func TestReadCacheCloseStopsFills(t *testing.T) {
 		}
 		return nil, ctx.Err()
 	}
-	c.missed("k", 0, 10, fetch)
-	c.missed("k", 0, 10, fetch)
+	c.missed("k", 0, 10, fetch, nil)
+	c.missed("k", 0, 10, fetch, nil)
 	done := make(chan struct{})
 	go func() { c.close(); close(done) }()
 	select {
@@ -292,6 +295,7 @@ func TestReadCacheCorruptUnitIsDroppedAndReadFromBackend(t *testing.T) {
 	vb.readCache.mu.Unlock()
 	require.NotEmpty(t, paths)
 	for _, p := range paths {
+		p = filepath.Join(vb.readCache.dir, p)
 		b, err := os.ReadFile(p)
 		require.NoError(t, err)
 		for i := 64; i < len(b); i++ {
@@ -423,13 +427,297 @@ func BenchmarkReadCacheHit(b *testing.B) {
 	defer c.close()
 	obj := make([]byte, readCacheUnit)
 	fetch := func(context.Context, uint32) ([]byte, error) { return obj, nil }
-	c.missed("k", 0, 8192, fetch)
-	c.missed("k", 0, 8192, fetch)
+	c.missed("k", 0, 8192, fetch, nil)
+	c.missed("k", 0, 8192, fetch, nil)
 	require.Eventually(b, func() bool { _, ok := c.read("k", 0, 8192); return ok }, 5*time.Second, time.Millisecond)
 	b.ResetTimer()
 	for b.Loop() {
 		if _, ok := c.read("k", 4096, 8192); !ok {
 			b.Fatal("miss")
 		}
+	}
+}
+
+// TestReadCacheNeverTouchesVolumeState points the cache at a volume's state
+// directory and at a cache that holds foreign files: startup refuses the
+// first, and rebuild and eviction leave every non-unit file alone.
+func TestReadCacheNeverTouchesVolumeState(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "vol-a")
+	wal := filepath.Join(stateDir, "wal", "chunks", "wal.00000001.bin")
+	require.NoError(t, os.MkdirAll(filepath.Dir(wal), 0o700))
+	require.NoError(t, os.WriteFile(wal, []byte("unsealed"), 0o600))
+	_, err := newReadCache(stateDir, 64<<20)
+	require.Error(t, err, "a directory that is not empty and has no marker is not a cache")
+	require.NoFileExists(t, filepath.Join(stateDir, ReadCacheMarker))
+
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(stateDir, link))
+	_, err = newReadCache(link, 64<<20)
+	require.Error(t, err, "a symbolic link is not a cache")
+
+	markerLink := t.TempDir()
+	require.NoError(t, os.Symlink(wal, filepath.Join(markerLink, ReadCacheMarker)))
+	_, err = newReadCache(markerLink, 64<<20)
+	require.Error(t, err, "a marker that is a link is refused")
+	b, err := os.ReadFile(wal)
+	require.NoError(t, err)
+	require.Equal(t, "unsealed", string(b))
+
+	// A real cache that also holds foreign files in a hash directory.
+	c := newTestReadCache(t, 2*readCacheUnit)
+	foreign := filepath.Join(c.dir, "ab", "wal.00000001.bin")
+	require.NoError(t, os.MkdirAll(filepath.Dir(foreign), 0o700))
+	require.NoError(t, os.WriteFile(foreign, []byte("x"), 0o600))
+	require.NoError(t, os.WriteFile(foreign+".tmp", []byte("x"), 0o600))
+	startReady(t, c)
+	obj := randBytes(t, readCacheUnit)
+	for _, k := range []string{"a", "b", "c", "d"} {
+		fillAll(t, c, k, obj, 0, readCacheUnit)
+	}
+	require.Positive(t, c.evicts.Load())
+	require.FileExists(t, foreign)
+	require.FileExists(t, foreign+".tmp")
+}
+
+func TestReadCacheFillsOnlyAfterVerifyAndOnlyMatchingBytes(t *testing.T) {
+	payload := randBytes(t, 6*DefaultBlockSize)
+	vb := encryptedCachedVB(t, "vol-rc-verify", payload)
+	vb.BlocksToObject.mu.RLock()
+	bl, ok := vb.BlocksToObject.lookup.find(0)
+	vb.BlocksToObject.mu.RUnlock()
+	require.True(t, ok)
+	ref := bl.chunkRef()
+	reject := func([]byte) error { return ErrIntegrity }
+	for range 3 {
+		require.ErrorIs(t, vb.readChunkVerified(t.Context(), vb.VolumeName, ref, 0, 4096, reject), ErrIntegrity)
+	}
+	require.Eventually(t, func() bool {
+		vb.readCache.mu.Lock()
+		defer vb.readCache.mu.Unlock()
+		return len(vb.readCache.filling) == 0
+	}, 5*time.Second, time.Millisecond)
+	require.Zero(t, vb.readCache.fills.Load(), "a rejected read never fills")
+
+	// A unit fetched after the object changed does not match the verified bytes.
+	c := newTestReadCache(t, 64<<20)
+	startReady(t, c)
+	verified := append([]byte("VBCE"), randBytes(t, 8188)...)
+	changed := append([]byte("VBCE"), randBytes(t, readCacheUnit-4)...)
+	check := func(unitStart uint32, unit []byte) bool {
+		return bytes.Equal(unit[:len(verified)], verified)
+	}
+	fetch := func(context.Context, uint32) ([]byte, error) { return changed, nil }
+	c.missed("k", 0, 8192, fetch, check)
+	c.missed("k", 0, 8192, fetch, check)
+	require.Eventually(t, func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.filling) == 0 }, 5*time.Second, time.Millisecond)
+	_, ok = c.read("k", 0, 10)
+	require.False(t, ok)
+}
+
+func TestReadCacheFillRechecksFreeSpaceAfterTheFetch(t *testing.T) {
+	c := newTestReadCache(t, 64<<20)
+	var free atomic.Uint64
+	free.Store(900 << 30)
+	c.statfs = func(string) (uint64, uint64, error) { return free.Load(), 1000 << 30, nil }
+	startReady(t, c)
+	gate := make(chan struct{})
+	fetch := func(context.Context, uint32) ([]byte, error) { <-gate; return make([]byte, readCacheUnit), nil }
+	c.missed("k", 0, 10, fetch, nil)
+	c.missed("k", 0, 10, fetch, nil)
+	free.Store(100 << 30) // another writer takes the space while the fetch waits
+	close(gate)
+	require.Eventually(t, func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.filling) == 0 }, 5*time.Second, time.Millisecond)
+	_, ok := c.read("k", 0, 10)
+	require.False(t, ok)
+	require.Zero(t, dirBytes(t, c.dir))
+}
+
+func TestReadCacheDiskUseStaysAtTheCap(t *testing.T) {
+	c := newTestReadCache(t, 4*readCacheUnit)
+	startReady(t, c)
+	obj := randBytes(t, readCacheUnit)
+	for i := range 12 {
+		fillAll(t, c, "k"+strconv.Itoa(i), obj, 0, readCacheUnit)
+		require.LessOrEqual(t, dirBytes(t, c.dir), c.capBytes)
+	}
+}
+
+func TestReadCacheFailedMarkWriteAllocatesNothing(t *testing.T) {
+	c := newTestReadCache(t, 64<<20)
+	require.NoError(t, os.Mkdir(filepath.Join(c.dir, ReadCacheUsage+".tmp"), 0o700))
+	startReady(t, c)
+	fillAll(t, c, "k", randBytes(t, readCacheUnit), 0, readCacheUnit)
+	_, ok := c.read("k", 0, 10)
+	require.False(t, ok)
+	require.Zero(t, dirBytes(t, c.dir))
+	c.mu.Lock()
+	require.Zero(t, c.used)
+	c.mu.Unlock()
+}
+
+func TestReadCacheCloseDoesNotWaitForARebuild(t *testing.T) {
+	c := newTestReadCache(t, 64<<20)
+	require.NoError(t, writeUsageFile(c, 5<<30))
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	c.rebuildFn = func() { <-block }
+	c.start()
+	begin := time.Now()
+	report := c.close()
+	require.Less(t, time.Since(begin), readCacheCloseWait+time.Second)
+	require.Contains(t, report, "finished=false")
+	require.Equal(t, int64(5<<30), ReadCacheUsageBytes(c.dir), "the conservative mark stays")
+}
+
+func writeUsageFile(c *readCache, n int64) error {
+	c.markMu.Lock()
+	defer c.markMu.Unlock()
+	return c.writeUsage(n)
+}
+
+// TestReadCacheS3MatchesReadsWithoutCache compares every read with the cache
+// on against the same read with it off, on the S3 backend, across overwrites.
+func TestReadCacheS3MatchesReadsWithoutCache(t *testing.T) {
+	name := fmt.Sprintf("vol-rc-s3-%d", time.Now().UnixNano())
+	vb, err := New(&VB{
+		VolumeName: name, VolumeSize: volumeSize, BaseDir: t.TempDir(), WALSyncInterval: -1,
+		MasterKey: testKey(t, 0x42), EncryptionEnabled: true, Cache: Cache{Config: CacheConfig{Size: 0}},
+	}, S3Backend, s3.S3Config{
+		VolumeName: name, VolumeSize: volumeSize, Region: "ap-southeast-2", Bucket: sharedBucket,
+		AccessKey: AccessKey, SecretKey: SecretKey, Host: fmt.Sprintf("https://%s", sharedServerHost), HTTPClient: testHTTPClient,
+	})
+	require.NoError(t, err)
+	require.NoError(t, vb.Backend.Init())
+	vb.BlockSize = DefaultBlockSize
+	vb.ObjBlockSize = 16 * DefaultBlockSize
+	require.NoError(t, vb.SaveState())
+	openWALsForReadTest(t, vb)
+
+	n := uint64(48 * DefaultBlockSize)
+	require.NoError(t, vb.WriteAt(0, randBytes(t, int(n))))
+	require.NoError(t, vb.Flush())
+	require.NoError(t, vb.WriteWALToChunk(true))
+	require.NoError(t, vb.EnableReadCache(filepath.Join(t.TempDir(), "rc"), 64<<20))
+	vb.readCache.statfs = func(string) (uint64, uint64, error) { return 900 << 30, 1000 << 30, nil }
+	require.Eventually(t, vb.readCache.ready.Load, 5*time.Second, time.Millisecond)
+	t.Cleanup(func() { vb.readCache.close() })
+
+	compare := func() {
+		cache := vb.readCache
+		vb.readCache = nil
+		want, err := vb.ReadAt(0, n)
+		vb.readCache = cache
+		require.NoError(t, err)
+		for range 3 {
+			got, err := vb.ReadAt(0, n)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+			require.Eventually(t, func() bool {
+				cache.mu.Lock()
+				defer cache.mu.Unlock()
+				return len(cache.filling) == 0
+			}, 5*time.Second, time.Millisecond)
+		}
+	}
+	compare()
+	require.Positive(t, vb.readCache.hits.Load())
+	for _, at := range []uint64{3, 17, 40} {
+		require.NoError(t, vb.WriteAt(at*uint64(DefaultBlockSize), randBytes(t, 5*DefaultBlockSize)))
+		require.NoError(t, vb.Flush())
+		require.NoError(t, vb.WriteWALToChunk(true))
+		compare()
+	}
+}
+
+// TestReadCacheCloneReopenAndReplacedSource reopens a clone engine with its
+// kept cache, then replaces the inherited epoch-zero source object under its
+// key: reads give the live map's data or the existing error, never other data.
+func TestReadCacheCloneReopenAndReplacedSource(t *testing.T) {
+	ctx := context.Background()
+	mv := newMapVolume(t, volumeSize, testKey(t, 0x42))
+	src, _ := mv.create(t, 5)
+	legacyBytes := randomBlockData(2)
+	writeDrain(t, src, 0, legacyBytes)
+	otherBytes := randomBlockData(2)
+	writeDrain(t, src, 8, otherBytes)
+	_, err := src.CreateSnapshot("snap")
+	require.NoError(t, err)
+
+	cloneName := "clone-rc-reopen"
+	cache := filepath.Join(t.TempDir(), "rc")
+	openClone := func(fromSnapshot bool) *VB {
+		c, err := New(&VB{
+			VolumeName: cloneName, VolumeSize: src.VolumeSize, BaseDir: src.BaseDir, WALSyncInterval: -1,
+			Cache: Cache{Config: CacheConfig{Size: 0}}, MasterKey: mv.key, EncryptionEnabled: true,
+		}, src.Backend.GetBackendType(), cloneBackendConfigFor(src, cloneName))
+		require.NoError(t, err)
+		if fromSnapshot {
+			openCloneBackend(t, c)
+			require.NoError(t, c.OpenFromSnapshot("snap"))
+		} else {
+			require.NoError(t, c.Backend.Init())
+			require.NoError(t, c.LoadState())
+			require.NoError(t, c.LoadLiveCheckpoint())
+			require.NoError(t, c.RecoverLocalWALs())
+			openMapWALs(t, c)
+		}
+		require.NoError(t, c.EnableReadCache(cache, 64<<20))
+		c.readCache.statfs = func(string) (uint64, uint64, error) { return 900 << 30, 1000 << 30, nil }
+		require.Eventually(t, c.readCache.ready.Load, 5*time.Second, time.Millisecond)
+		return c
+	}
+	settle := func(c *VB) {
+		require.Eventually(t, func() bool {
+			c.readCache.mu.Lock()
+			defer c.readCache.mu.Unlock()
+			return len(c.readCache.filling) == 0
+		}, 5*time.Second, time.Millisecond)
+	}
+
+	clone := openClone(true)
+	ownBytes := randomBlockData(1)
+	require.NoError(t, clone.Write(4, ownBytes))
+	require.NoError(t, clone.DrainToBackendCtx(ctx))
+	for range 3 {
+		require.Equal(t, legacyBytes, readBlocks(t, clone, 0, 2))
+		require.Equal(t, ownBytes, readBlocks(t, clone, 4, 1))
+		settle(clone)
+	}
+	require.Positive(t, clone.readCache.hits.Load())
+	clone.readCache.close()
+	require.NoError(t, clone.SaveState())
+	require.NoError(t, clone.SaveLiveCheckpoint())
+	clone.Detach()
+
+	reopened := openClone(false)
+	t.Cleanup(func() { reopened.readCache.close() })
+	require.Equal(t, legacyBytes, readBlocks(t, reopened, 0, 2))
+	require.Equal(t, ownBytes, readBlocks(t, reopened, 4, 1))
+	require.Positive(t, reopened.readCache.hits.Load(), "the kept cache serves the reopened clone")
+
+	// Replace the inherited source object under its key with the other chunk.
+	src.BlocksToObject.mu.RLock()
+	first, ok1 := src.BlocksToObject.lookup.find(0)
+	second, ok2 := src.BlocksToObject.lookup.find(8)
+	src.BlocksToObject.mu.RUnlock()
+	require.True(t, ok1 && ok2)
+	require.Zero(t, first.ChunkEpoch, "the source chunk uses an epoch-zero key")
+	path := func(id uint64) string { return filepath.Join(mv.root, types.GetFilePath(types.FileTypeChunk, id, src.VolumeName)) }
+	b, err := os.ReadFile(path(second.ObjectID))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path(first.ObjectID), b, 0o600))
+
+	got, err := reopened.ReadAt(0, 2*uint64(reopened.BlockSize))
+	require.NoError(t, err, "the retained units still authenticate for the live map")
+	require.Equal(t, legacyBytes, got)
+	reopened.readCache.drop(first.chunkRef().Key(src.VolumeName), 0, 1<<20)
+	for range 3 {
+		got, err := reopened.ReadAt(0, 2*uint64(reopened.BlockSize))
+		if err == nil {
+			require.Equal(t, legacyBytes, got, "never other data")
+		} else {
+			require.ErrorIs(t, err, ErrIntegrity)
+		}
+		settle(reopened)
 	}
 }

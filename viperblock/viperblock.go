@@ -4494,10 +4494,22 @@ func (vb *VB) readChunkVerified(ctx context.Context, volume string, ref types.Ch
 	if err != nil {
 		return err
 	}
+	if err := verify(data); err != nil {
+		return err
+	}
+	// Only a verified range fills, and a fetched unit is kept only if it holds
+	// the same bytes where it overlaps that range and, for the first unit, the
+	// encrypted chunk magic.
 	c.missed(key, offset, length, func(fctx context.Context, unitStart uint32) ([]byte, error) {
 		return vb.readCacheUnit(fctx, volume, ref, unitStart)
+	}, func(unitStart uint32, unit []byte) bool {
+		if unitStart == 0 && (len(unit) < 4 || string(unit[:4]) != "VBCE") {
+			return false
+		}
+		lo, hi := max(offset, unitStart), min(offset+length, unitStart+uint32(len(unit)))
+		return lo >= hi || bytes.Equal(unit[lo-unitStart:hi-unitStart], data[lo-offset:hi-offset])
 	})
-	return verify(data)
+	return nil
 }
 
 // readCacheUnit fetches one unit; the last unit of an object is short, so a

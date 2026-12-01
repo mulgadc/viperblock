@@ -572,8 +572,9 @@ func (p *ViperBlockPlugin) open(readonly bool,
 	}
 
 	if read_cache_dir != "" && !readonly {
+		// The cache is only a copy: without it the volume still reads from the backend.
 		if err := vb.EnableReadCache(read_cache_dir, read_cache_mb<<20); err != nil {
-			return &ViperBlockConnection{}, nbdkit.PluginError{Errmsg: fmt.Sprintf("Could not start read cache: %v", err)}
+			slog.Warn("read cache: not started, reading from the backend", "volume", volume, "err", err)
 		}
 	}
 
