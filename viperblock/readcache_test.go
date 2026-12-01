@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -764,9 +765,20 @@ func TestReadCacheFailedUnlinkKeepsTheFillOut(t *testing.T) {
 	require.False(t, ok, "no room while the evicted file is still on disk")
 	require.LessOrEqual(t, dirBytes(t, c.dir), c.capBytes)
 
-	// Close leaves the failed unlinks charged and does not retry them.
+	// Close leaves the failed unlinks charged and does not retry them: the
+	// debts are the same objects after close, so no removal was attempted.
+	c.mu.Lock()
+	before := slices.Clone(c.debts)
+	c.mu.Unlock()
+	require.NotEmpty(t, before)
+	var removals atomic.Int64
+	c.removeFn = func(string) { removals.Add(1) }
 	begin := time.Now()
 	c.close()
 	require.Less(t, time.Since(begin), time.Second)
+	require.Zero(t, removals.Load(), "close must not retry a failed unlink")
+	c.mu.Lock()
+	require.Equal(t, before, c.debts)
+	c.mu.Unlock()
 	require.GreaterOrEqual(t, ReadCacheUsageBytes(c.dir), dirBytes(t, c.dir))
 }

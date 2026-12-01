@@ -87,7 +87,8 @@ type readCache struct {
 	wg        sync.WaitGroup
 	ctx       context.Context
 	cancel    context.CancelFunc
-	rebuildFn func() // test hook: runs before the rebuild lists the directory
+	rebuildFn func()                // test hook: runs before the rebuild lists the directory
+	removeFn  func(path string) // test hook: sees each unit file removal
 
 	hits, misses, fills, fillBytes, fillDrops, admitSkips, evicts, guardStops, aeadDrops atomic.Int64
 }
@@ -284,7 +285,7 @@ func (c *readCache) unlink(victims []*readCacheEnt) {
 	var freed int64
 	var failed []unlinkDebt
 	for _, e := range victims {
-		if err := c.root.Remove(e.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := c.removeUnit(e.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			failed = append(failed, unlinkDebt{e.path, padded(e.size)})
 			continue
 		}
@@ -296,6 +297,13 @@ func (c *readCache) unlink(victims []*readCacheEnt) {
 	c.mu.Unlock()
 }
 
+func (c *readCache) removeUnit(path string) error {
+	if c.removeFn != nil {
+		c.removeFn(path)
+	}
+	return c.root.Remove(path)
+}
+
 func (c *readCache) retryDebts() {
 	c.mu.Lock()
 	debts := c.debts
@@ -304,7 +312,7 @@ func (c *readCache) retryDebts() {
 	var freed int64
 	var still []unlinkDebt
 	for _, d := range debts {
-		if err := c.root.Remove(d.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := c.removeUnit(d.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			still = append(still, d)
 			continue
 		}
