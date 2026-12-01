@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -111,12 +110,10 @@ func newReadCache(dir string, capBytes int64) (*readCache, error) {
 }
 
 func (c *readCache) start() {
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
+	c.wg.Go(func() {
 		c.rebuild()
 		c.ready.Store(true)
-	}()
+	})
 }
 
 func unitKey(key string, unit uint32) string { return key + "#" + strconv.FormatUint(uint64(unit), 10) }
@@ -154,7 +151,7 @@ func (c *readCache) readUnit(ukey string, offset, length int64) ([]byte, bool) {
 	if err != nil {
 		return nil, false
 	}
-	defer unix.Close(fd) //nolint:errcheck // read-only descriptor
+	defer unix.Close(fd)
 	start := offset &^ (readCacheAlign - 1)
 	end := padded(offset + length)
 	buf := alignedBlock(int(end - start))
@@ -229,7 +226,8 @@ func (c *readCache) admitLocked(ukey string) bool {
 	for c.ghostL.Len() > c.ghostCap {
 		old := c.ghostL.Back()
 		c.ghostL.Remove(old)
-		delete(c.ghost, old.Value.(string))
+		k, _ := old.Value.(string)
+		delete(c.ghost, k)
 	}
 	return false
 }
@@ -267,9 +265,7 @@ func (c *readCache) fillUnit(ukey string, unitStart uint32, fetch func(ctx conte
 	c.filling[ukey] = struct{}{}
 	c.reserved += readCacheUnit
 	c.mu.Unlock()
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
+	c.wg.Go(func() {
 		defer func() {
 			c.mu.Lock()
 			delete(c.filling, ukey)
@@ -297,7 +293,7 @@ func (c *readCache) fillUnit(ukey string, unitStart uint32, fetch func(ctx conte
 		c.fills.Add(1)
 		c.fillBytes.Add(int64(len(data)))
 		telemetry.RecordReadCacheEvent(context.Background(), "fill", 1)
-	}()
+	})
 }
 
 // headroom reports whether one more unit keeps free space above the reserve
@@ -328,7 +324,7 @@ func (c *readCache) evictFraction(pct int) {
 func (c *readCache) evictLocked(more func() bool) []string {
 	var paths []string
 	for c.lru.Len() > 0 && more() {
-		e := c.lru.Back().Value.(*readCacheEnt)
+		e, _ := c.lru.Back().Value.(*readCacheEnt)
 		c.removeLocked(e)
 		paths = append(paths, e.path)
 	}
@@ -426,41 +422,31 @@ func ReadCacheUsageBytes(dir string) int64 {
 	return max(n, 0)
 }
 
-// rebuild indexes the units a previous process left, oldest first by fill time.
+// rebuild indexes the units a previous process left, oldest first by fill
+// time. It works inside an os.Root, so a symbolic link cannot lead it out.
 func (c *readCache) rebuild() {
 	if c.rebuildFn != nil {
 		c.rebuildFn()
 	}
+	root, err := os.OpenRoot(c.dir)
+	if err != nil {
+		return
+	}
+	defer root.Close()
 	type found struct {
 		ent *readCacheEnt
 		mod time.Time
 	}
 	var all []found
-	_ = filepath.WalkDir(c.dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || c.ctx.Err() != nil {
-			return fs.SkipAll
+	for i := range 256 {
+		if c.ctx.Err() != nil {
+			return
 		}
-		if d.IsDir() {
-			return nil
+		sub := fmt.Sprintf("%02x", i)
+		for _, f := range c.scanSub(root, sub) {
+			all = append(all, found{f.ent, f.mod})
 		}
-		name := d.Name()
-		if strings.HasSuffix(name, ".tmp") && filepath.Dir(path) != c.dir {
-			_ = os.Remove(path)
-			return nil
-		}
-		dash := strings.LastIndexByte(name, '-')
-		if dash < 0 || filepath.Dir(path) == c.dir {
-			return nil
-		}
-		raw, err1 := hex.DecodeString(name[:dash])
-		size, err2 := strconv.ParseInt(name[dash+1:], 10, 64)
-		info, err3 := d.Info()
-		if err1 != nil || err2 != nil || err3 != nil || size <= 0 || size > readCacheUnit {
-			return nil
-		}
-		all = append(all, found{&readCacheEnt{key: string(raw), path: path, size: size}, info.ModTime()})
-		return nil
-	})
+	}
 	slices.SortFunc(all, func(a, b found) int { return a.mod.Compare(b.mod) })
 	c.mu.Lock()
 	for _, f := range all {
@@ -474,6 +460,60 @@ func (c *readCache) rebuild() {
 	victims := c.evictLocked(func() bool { return c.used > c.capBytes })
 	c.mu.Unlock()
 	c.removeFiles(victims)
+}
+
+type scannedUnit struct {
+	ent *readCacheEnt
+	mod time.Time
+}
+
+// scanSub lists one hash subdirectory, removes partial units and returns the rest.
+func (c *readCache) scanSub(root *os.Root, sub string) []scannedUnit {
+	d, err := root.Open(sub)
+	if err != nil {
+		return nil
+	}
+	des, _ := d.ReadDir(-1)
+	_ = d.Close()
+	var out []scannedUnit
+	for _, de := range des {
+		name := de.Name()
+		if !de.Type().IsRegular() {
+			continue
+		}
+		if strings.HasSuffix(name, ".tmp") {
+			_ = root.Remove(filepath.Join(sub, name))
+			continue
+		}
+		ent, ok := parseUnitName(name)
+		if !ok {
+			continue
+		}
+		info, err := de.Info()
+		if err != nil {
+			continue
+		}
+		ent.path = filepath.Join(c.dir, sub, name)
+		out = append(out, scannedUnit{ent, info.ModTime()})
+	}
+	return out
+}
+
+// parseUnitName reads the key and size from a unit file name.
+func parseUnitName(name string) (*readCacheEnt, bool) {
+	dash := strings.LastIndexByte(name, '-')
+	if dash < 0 {
+		return nil, false
+	}
+	raw, err := hex.DecodeString(name[:dash])
+	if err != nil {
+		return nil, false
+	}
+	size, err := strconv.ParseInt(name[dash+1:], 10, 64)
+	if err != nil || size <= 0 || size > readCacheUnit {
+		return nil, false
+	}
+	return &readCacheEnt{key: string(raw), size: size}, true
 }
 
 // close stops fills, waits for them and writes the exact usage.

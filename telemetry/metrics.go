@@ -572,5 +572,6 @@ func RecordReadCacheEvent(ctx context.Context, event string, n int64) {
 			metric.WithAttributeSet(attribute.NewSet(attribute.String("event", event))),
 		})
 	}
-	readCacheEvents.Add(ctx, n, opts.([]metric.AddOption)...)
+	o, _ := opts.([]metric.AddOption)
+	readCacheEvents.Add(ctx, n, o...)
 }

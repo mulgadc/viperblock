@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -228,7 +227,7 @@ func TestReadCacheCloseStopsFills(t *testing.T) {
 func TestEnableReadCacheRefusesUnencryptedVolume(t *testing.T) {
 	vb := newFileBackedVB(t, "vol-rc-clear", nil)
 	err := vb.EnableReadCache(t.TempDir(), 64<<20)
-	require.True(t, errors.Is(err, ErrReadCacheUnencrypted))
+	require.ErrorIs(t, err, ErrReadCacheUnencrypted)
 }
 
 // encryptedCachedVB writes payload, moves it to chunks and turns on the cache.
