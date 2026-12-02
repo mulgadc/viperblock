@@ -116,6 +116,11 @@ var use_shardwal bool = false
 var lease_epoch uint64
 var qualified_chunks bool
 
+// read_cache_dir and read_cache_mb turn on the local read cache; both empty or
+// zero keep it off. Only an encrypted volume accepts them.
+var read_cache_dir string
+var read_cache_mb int64
+
 // launchChunkIDs reserves qualified payload IDs across all opens under lease_epoch.
 var launchChunkIDs atomic.Uint64
 
@@ -277,6 +282,16 @@ func (p *ViperBlockPlugin) Config(key string, value string) error {
 			return err
 		}
 		return nil
+	} else if key == "read_cache_dir" {
+		read_cache_dir = value
+		return nil
+	} else if key == "read_cache_mb" {
+		var err error
+		read_cache_mb, err = strconv.ParseInt(value, 10, 64)
+		if err == nil && read_cache_mb < 0 {
+			err = fmt.Errorf("read_cache_mb must not be negative")
+		}
+		return err
 	} else if key == "qualified_chunks" {
 		var err error
 		qualified_chunks, err = strconv.ParseBool(value)
@@ -327,6 +342,8 @@ func (p *ViperBlockPlugin) ConfigComplete() error {
 		return nbdkit.PluginError{Errmsg: "access_key parameter is required"}
 	} else if secret_key == "" {
 		return nbdkit.PluginError{Errmsg: "secret_key parameter is required"}
+	} else if (read_cache_dir == "") != (read_cache_mb == 0) {
+		return nbdkit.PluginError{Errmsg: "read_cache_dir and read_cache_mb must be given together"}
 	} else if base_dir == "" {
 		return nbdkit.PluginError{Errmsg: "base_dir parameter is required"}
 	} else if host == "" {
@@ -351,6 +368,9 @@ func (p *ViperBlockPlugin) ConfigComplete() error {
 		return nbdkit.PluginError{Errmsg: fmt.Sprintf("Could not load encryption key: %v", err)}
 	}
 	loadedMasterKey = mkey
+	if read_cache_dir != "" && loadedMasterKey == nil {
+		return nbdkit.PluginError{Errmsg: viperblock.ErrReadCacheUnencrypted.Error()}
+	}
 	return nil
 }
 
@@ -549,6 +569,13 @@ func (p *ViperBlockPlugin) open(readonly bool,
 
 	if err != nil {
 		return &ViperBlockConnection{}, nbdkit.PluginError{Errmsg: fmt.Sprintf("Could not open Block WAL: %v", err)}
+	}
+
+	if read_cache_dir != "" && !readonly {
+		// The cache is only a copy: without it the volume still reads from the backend.
+		if err := vb.EnableReadCache(read_cache_dir, read_cache_mb<<20); err != nil {
+			slog.Warn("read cache: not started, reading from the backend", "volume", volume, "err", err)
+		}
 	}
 
 	vb.WALSyncInterval = viperblock.DefaultWALSyncInterval

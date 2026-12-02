@@ -544,3 +544,34 @@ func RecordCacheLookup(ctx context.Context, hit bool) {
 	}
 	cacheLookups.Add(ctx, 1, cacheMissOpts...)
 }
+
+var (
+	readCacheEventsOnce sync.Once
+	readCacheEvents     metric.Int64Counter
+	readCacheEventOpts  sync.Map
+)
+
+// RecordReadCacheEvent counts read cache events: hit, miss, fill, fill_drop,
+// evict, guard_stop and aead_drop.
+func RecordReadCacheEvent(ctx context.Context, event string, n int64) {
+	readCacheEventsOnce.Do(func() {
+		var err error
+		readCacheEvents, err = otel.Meter(meterName).Int64Counter("viperblock.read_cache.events",
+			metric.WithDescription("Count of local read cache events by kind."),
+			metric.WithUnit("{event}"))
+		if err != nil {
+			otel.Handle(err)
+		}
+	})
+	if readCacheEvents == nil || n <= 0 {
+		return
+	}
+	opts, ok := readCacheEventOpts.Load(event)
+	if !ok {
+		opts, _ = readCacheEventOpts.LoadOrStore(event, []metric.AddOption{
+			metric.WithAttributeSet(attribute.NewSet(attribute.String("event", event))),
+		})
+	}
+	o, _ := opts.([]metric.AddOption)
+	readCacheEvents.Add(ctx, n, o...)
+}

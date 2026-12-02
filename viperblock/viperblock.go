@@ -473,6 +473,9 @@ type VB struct {
 	// re-try).
 	chunkMagicChecked sync.Map
 
+	// readCache keeps chunk units on local disk; nil when off.
+	readCache *readCache
+
 	// SeqNumHighWater is the in-memory mirror of VBState.SeqNumHighWater —
 	// the largest SeqNum that may be handed out without persisting a new
 	// VBState. reserveSeqNum hands out values lock-free via SeqNum.Add until
@@ -4453,6 +4456,97 @@ func (vb *VB) nextChunkRef() (types.ChunkRef, error) {
 	}
 }
 
+// EnableReadCache starts a read cache of at most capBytes in dir. Only an
+// encrypted volume may have one, because AEAD is what catches a bad unit.
+func (vb *VB) EnableReadCache(dir string, capBytes int64) error {
+	if !vb.EncryptionEnabled {
+		return ErrReadCacheUnencrypted
+	}
+	c, err := newReadCache(dir, capBytes)
+	if err != nil {
+		return err
+	}
+	vb.readCache = c
+	c.start()
+	return nil
+}
+
+// readChunkVerified reads a chunk range and passes it to verify. When the
+// range came from the read cache and verify fails, the units are dropped and
+// the range is read from the backend once.
+func (vb *VB) readChunkVerified(ctx context.Context, volume string, ref types.ChunkRef, offset, length uint32, verify func([]byte) error) error {
+	c := vb.readCache
+	if c == nil {
+		data, err := vb.readChunk(ctx, volume, ref, offset, length)
+		if err != nil {
+			return err
+		}
+		return verify(data)
+	}
+	key := ref.Key(volume)
+	if data, ok := c.read(key, offset, length); ok {
+		if err := verify(data); err == nil {
+			return nil
+		}
+		c.drop(key, offset, length)
+	}
+	data, err := vb.readChunk(ctx, volume, ref, offset, length)
+	if err != nil {
+		return err
+	}
+	if err := verify(data); err != nil {
+		return err
+	}
+	// Only a verified range fills, and a fetched unit is kept only if it holds
+	// the same bytes where it overlaps that range and, for the first unit, the
+	// encrypted chunk magic.
+	c.missed(key, offset, length, func(fctx context.Context, unitStart uint32) ([]byte, error) {
+		return vb.readCacheUnit(fctx, volume, ref, unitStart)
+	}, func(unitStart uint32, unit []byte) bool {
+		if unitStart == 0 && (len(unit) < 4 || string(unit[:4]) != "VBCE") {
+			return false
+		}
+		lo, hi := max(offset, unitStart), min(offset+length, unitStart+safecast.IntToUint32(len(unit)))
+		return lo >= hi || bytes.Equal(unit[lo-unitStart:hi-unitStart], data[lo-offset:hi-offset])
+	})
+	return nil
+}
+
+// readCacheUnit fetches one unit; the last unit of an object is short, so a
+// short read falls back to the whole object.
+func (vb *VB) readCacheUnit(ctx context.Context, volume string, ref types.ChunkRef, unitStart uint32) ([]byte, error) {
+	b, err := vb.readChunk(ctx, volume, ref, unitStart, readCacheUnit)
+	if !errors.Is(err, types.ErrShortRead) && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return b, err
+	}
+	full, err := vb.readChunk(ctx, volume, ref, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	if int(unitStart) >= len(full) {
+		return nil, types.ErrShortRead
+	}
+	return full[unitStart:min(int(unitStart)+readCacheUnit, len(full))], nil
+}
+
+// readChunkHeader reads a chunk header through the read cache. A cached
+// header without the encrypted magic is read again from the backend.
+func (vb *VB) readChunkHeader(ctx context.Context, volume string, ref types.ChunkRef, offset, length uint32) ([]byte, error) {
+	var out []byte
+	errMagic := errors.New("magic")
+	err := vb.readChunkVerified(ctx, volume, ref, offset, length, func(b []byte) error {
+		out = b
+		if len(b) >= 4 && string(b[:4]) == "VBCE" {
+			return nil
+		}
+		return errMagic
+	})
+	if errors.Is(err, errMagic) {
+		return out, nil
+	}
+	return out, err
+}
+
 func (vb *VB) readChunk(ctx context.Context, volume string, ref types.ChunkRef, offset, length uint32) ([]byte, error) {
 	if ref.Epoch != 0 {
 		return vb.Backend.ReadChunkFromCtx(ctx, volume, ref, offset, length)
@@ -5995,16 +6089,11 @@ func (vb *VB) readRun(ctx context.Context, cb ConsecutiveBlock, extra int, extra
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return vb.readChunk(ctx, vb.VolumeName, ref, off, l)
+		return vb.readChunkHeader(ctx, vb.VolumeName, ref, off, l)
 	}); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	blockData, err := vb.readChunk(ctx, vb.VolumeName, ref, cb.ObjectOffset, length)
-	if err != nil {
 		return err
 	}
 
@@ -6016,16 +6105,17 @@ func (vb *VB) readRun(ctx context.Context, cb ConsecutiveBlock, extra int, extra
 		plain = make([]byte, fetchBlocks*int(vb.BlockSize))
 	}
 
+	wide := cb
 	if vb.EncryptionEnabled {
-		wide := cb
 		wide.NumBlocks = safecast.IntToUint16(fetchBlocks)
 		if extra > 0 {
 			wide.SeqNums = append(slices.Clone(cb.SeqNums), extraSeqNums...)
 		}
-		if err := vb.openChunkRun(blockData, wide, vb.VolumeUUID, vb.volumeNameHash, plain); err != nil {
-			return err
+	}
+	if err := vb.readChunkVerified(ctx, vb.VolumeName, ref, cb.ObjectOffset, length, func(blockData []byte) error {
+		if vb.EncryptionEnabled {
+			return vb.openChunkRun(blockData, wide, vb.VolumeUUID, vb.volumeNameHash, plain)
 		}
-	} else {
 		// openChunkRun length-checks the encrypted path; the cleartext path
 		// must not be weaker. A short body here would leave the tail of dst
 		// zero-filled and then get cached as valid.
@@ -6034,6 +6124,9 @@ func (vb *VB) readRun(ctx context.Context, cb ConsecutiveBlock, extra int, extra
 				types.ErrShortRead, cb.ObjectID, cb.ObjectOffset, fetchBlocks, len(blockData), length)
 		}
 		copy(plain, blockData)
+		return nil
+	}); err != nil {
+		return err
 	}
 
 	if extra == 0 {
@@ -7318,6 +7411,10 @@ func (vb *VB) CloseCtx(ctx context.Context) error {
 	// has stopped writing to would read as a dual-open on the next opener.
 	defer vb.releaseEngine()
 
+	if vb.readCache != nil {
+		vb.logger().Info(vb.readCache.close(), "volume", vb.VolumeName)
+	}
+
 	// Stop background goroutines before flushing
 	vb.StopChunkGC()
 	vb.StopChunkUploader()
@@ -7876,27 +7973,30 @@ func (vb *VB) readInheritedBlock(ctx context.Context, volume string, uuid [4]byt
 	return dst, nil
 }
 
-// readBaseRun checks the chunk header and reads one run from a source volume,
-// stopping before either call once ctx is done.
-func (vb *VB) readBaseRun(ctx context.Context, sourceVolume string, cb ConsecutiveBlock, length uint32) ([]byte, error) {
+// readBaseRun checks the chunk header and reads one run from a source volume
+// into use, stopping before either call once ctx is done.
+func (vb *VB) readBaseRun(ctx context.Context, sourceVolume string, cb ConsecutiveBlock, length uint32, use func([]byte) error) error {
 	ref := types.ChunkRef{Epoch: cb.ChunkEpoch, ID: cb.ObjectID}
 	if err := vb.checkChunkMagic(sourceVolume, ref, func(off, l uint32) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return vb.readChunk(ctx, sourceVolume, ref, off, l)
+		return vb.readChunkHeader(ctx, sourceVolume, ref, off, l)
 	}); err != nil {
-		return nil, fmt.Errorf("ReadFrom source %s: %w", sourceVolume, err)
+		return fmt.Errorf("ReadFrom source %s: %w", sourceVolume, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
-
-	blockData, err := vb.readChunk(ctx, sourceVolume, ref, cb.ObjectOffset, length)
-	if err != nil {
-		return nil, fmt.Errorf("ReadFrom source %s object %d: %w", sourceVolume, ref.ID, err)
+	var used bool
+	err := vb.readChunkVerified(ctx, sourceVolume, ref, cb.ObjectOffset, length, func(b []byte) error {
+		used = true
+		return use(b)
+	})
+	if err != nil && !used {
+		return fmt.Errorf("ReadFrom source %s object %d: %w", sourceVolume, ref.ID, err)
 	}
-	return blockData, nil
+	return err
 }
 
 // fetchBaseBlocksFromBackend fetches blocks from the source volume's backend storage.
@@ -7955,28 +8055,21 @@ func (vb *VB) fetchBaseBlocksFromBackend(ctx context.Context, sourceVolume strin
 		start := cb.BlockPosition * uint64(vb.BlockSize)
 		end := start + uint64(cb.NumBlocks)*uint64(vb.BlockSize)
 
-		blockData, err := vb.readBaseRun(ctx, sourceVolume, cb, consecutiveBlockOffset)
-		if err != nil {
-			return err
-		}
-
-		expectedLen := int(consecutiveBlockOffset)
-		if len(blockData) != expectedLen {
-			return fmt.Errorf("ReadFrom source %s object %d: short read: got %d bytes, expected %d", sourceVolume, cb.ObjectID, len(blockData), expectedLen)
-		}
-
-		if vb.EncryptionEnabled {
-			if err := vb.openChunkRun(blockData, cb, uuid, nameHash, data[start:end]); err != nil {
-				return fmt.Errorf("base chunk decrypt source %s: %w", sourceVolume, err)
+		if err := vb.readBaseRun(ctx, sourceVolume, cb, consecutiveBlockOffset, func(blockData []byte) error {
+			expectedLen := int(consecutiveBlockOffset)
+			if len(blockData) != expectedLen {
+				return fmt.Errorf("ReadFrom source %s object %d: short read: got %d bytes, expected %d", sourceVolume, cb.ObjectID, len(blockData), expectedLen)
 			}
-		} else {
-			// See vb.read: the cleartext path needs the same length check the
-			// encrypted path gets from openChunkRun.
-			if len(blockData) != int(consecutiveBlockOffset) {
-				return fmt.Errorf("%w: base source %s chunk %d offset %d run %d: got %d bytes, expected %d",
-					types.ErrShortRead, sourceVolume, cb.ObjectID, cb.ObjectOffset, cb.NumBlocks, len(blockData), consecutiveBlockOffset)
+			if vb.EncryptionEnabled {
+				if err := vb.openChunkRun(blockData, cb, uuid, nameHash, data[start:end]); err != nil {
+					return fmt.Errorf("base chunk decrypt source %s: %w", sourceVolume, err)
+				}
+				return nil
 			}
 			copy(data[start:end], blockData)
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 

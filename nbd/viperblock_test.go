@@ -48,7 +48,50 @@ func resetPluginConfigState() {
 	loadedMasterKey = nil
 	lease_epoch = 0
 	qualified_chunks = false
+	read_cache_dir = ""
+	read_cache_mb = 0
 	launchChunkIDs.Store(0)
+}
+
+func validPluginConfig() {
+	size = 1
+	volume = "vol-1"
+	bucket = "bucket-1"
+	region = "region-1"
+	access_key = "argv-access-key"
+	secret_key = "argv-secret-key"
+	base_dir = "/data"
+	host = "localhost:9000"
+}
+
+// TestConfig_ReadCacheNeedsBothParamsAndAKey pins that the read cache takes
+// its directory and cap together and refuses a volume with no master key.
+func TestConfig_ReadCacheNeedsBothParamsAndAKey(t *testing.T) {
+	defer resetPluginConfigState()
+	t.Setenv(viperblock.EncryptionKeyEnv, "")
+	p := &ViperBlockPlugin{}
+
+	resetPluginConfigState()
+	validPluginConfig()
+	require.NoError(t, p.Config("read_cache_dir", "/cache/vol-1"))
+	require.Error(t, p.ConfigComplete(), "a directory without a cap is refused")
+
+	resetPluginConfigState()
+	validPluginConfig()
+	require.Error(t, p.Config("read_cache_mb", "-1"))
+	require.NoError(t, p.Config("read_cache_mb", "1024"))
+	require.Error(t, p.ConfigComplete(), "a cap without a directory is refused")
+
+	resetPluginConfigState()
+	validPluginConfig()
+	require.NoError(t, p.Config("read_cache_dir", "/cache/vol-1"))
+	require.NoError(t, p.Config("read_cache_mb", "1024"))
+	err := p.ConfigComplete()
+	require.ErrorContains(t, err, viperblock.ErrReadCacheUnencrypted.Error(), "an unencrypted volume is refused")
+
+	resetPluginConfigState()
+	validPluginConfig()
+	require.NoError(t, p.ConfigComplete(), "no read cache parameters keep today's behaviour")
 }
 
 // TestConfig_WalBaseDirRoundTrips pins that the "wal_base_dir" nbdkit param
