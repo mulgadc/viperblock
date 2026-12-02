@@ -223,6 +223,17 @@ func (c *readCache) readUnit(ukey string, offset, length int64) ([]byte, bool) {
 	buf := alignedBlock(int(end - start))
 	n, _ := f.ReadAt(buf, start)
 	if int64(n) < offset+length-start {
+		// A unit shorter than its name says is dropped, so a later miss refills it.
+		c.mu.Lock()
+		if c.ents[ukey] == e {
+			c.unindexLocked(e)
+		} else {
+			e = nil
+		}
+		c.mu.Unlock()
+		if e != nil {
+			c.unlink([]*readCacheEnt{e})
+		}
 		return nil, false
 	}
 	out := make([]byte, length)
@@ -614,7 +625,13 @@ func (c *readCache) rebuild() bool {
 		if c.ctx.Err() != nil {
 			return false
 		}
-		all = append(all, c.scanSub(fmt.Sprintf("%02x", i))...)
+		units, ok := c.scanSub(fmt.Sprintf("%02x", i))
+		if !ok {
+			// An index that missed files would undercount them: the cache
+			// stays off and the conservative usage mark stays.
+			return false
+		}
+		all = append(all, units...)
 	}
 	if c.ctx.Err() != nil {
 		return false
@@ -639,13 +656,19 @@ func (c *readCache) rebuild() bool {
 
 // scanSub lists one hash subdirectory. It removes only partial units whose
 // names it can parse, and returns the complete units.
-func (c *readCache) scanSub(sub string) []scannedUnit {
+func (c *readCache) scanSub(sub string) ([]scannedUnit, bool) {
 	d, err := c.root.Open(sub)
-	if err != nil {
-		return nil
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, true
 	}
-	des, _ := d.ReadDir(-1)
+	if err != nil {
+		return nil, false
+	}
+	des, err := d.ReadDir(-1)
 	_ = d.Close()
+	if err != nil {
+		return nil, false
+	}
 	var out []scannedUnit
 	for _, de := range des {
 		name := de.Name()
@@ -670,12 +693,12 @@ func (c *readCache) scanSub(sub string) []scannedUnit {
 		}
 		info, err := de.Info()
 		if err != nil {
-			continue
+			return nil, false
 		}
 		ent.path = filepath.Join(sub, name)
 		out = append(out, scannedUnit{ent, info.ModTime()})
 	}
-	return out
+	return out, true
 }
 
 // parseUnitName reads the key and size from a unit file name.

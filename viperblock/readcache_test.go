@@ -588,7 +588,11 @@ func TestReadCacheCloseDoesNotWaitForARebuild(t *testing.T) {
 func writeUsageFile(c *readCache, n int64) error {
 	c.markMu.Lock()
 	defer c.markMu.Unlock()
-	return c.writeUsage(n)
+	if err := c.writeUsage(n); err != nil {
+		return err
+	}
+	c.mark = n
+	return nil
 }
 
 // TestReadCacheS3MatchesReadsWithoutCache compares every read with the cache
@@ -909,4 +913,45 @@ func TestReadCacheCloseAfterTimeoutDoesNotWaitForTheIndexLock(t *testing.T) {
 	report := c.close()
 	require.Less(t, time.Since(begin), readCacheCloseWait+time.Second)
 	require.Contains(t, report, "finished=false")
+}
+
+// TestReadCacheRebuildStaysOffWhenADirectoryCannotBeRead makes one hash
+// directory unreadable: the cache stays off and keeps the earlier mark.
+func TestReadCacheRebuildStaysOffWhenADirectoryCannotBeRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	c := newTestReadCache(t, 64<<20)
+	require.NoError(t, writeUsageFile(c, 3<<30))
+	sub := filepath.Join(c.dir, "ab")
+	require.NoError(t, os.MkdirAll(sub, 0o700))
+	require.NoError(t, os.Chmod(sub, 0))
+	t.Cleanup(func() { _ = os.Chmod(sub, 0o700) })
+	c.start()
+	require.Never(t, c.ready.Load, 200*time.Millisecond, 10*time.Millisecond)
+	c.close()
+	require.Equal(t, int64(3<<30), ReadCacheUsageBytes(c.dir))
+}
+
+// TestReadCacheTruncatedUnitIsDroppedAndRefilled truncates a cached unit: the
+// read misses, the unit leaves the index, and the next misses refill it.
+func TestReadCacheTruncatedUnitIsDroppedAndRefilled(t *testing.T) {
+	c := newTestReadCache(t, 64<<20)
+	startReady(t, c)
+	obj := randBytes(t, readCacheUnit)
+	fillAll(t, c, "k", obj, 0, readCacheUnit)
+	c.mu.Lock()
+	path := filepath.Join(c.dir, c.ents["k#0"].path)
+	c.mu.Unlock()
+	require.NoError(t, os.Truncate(path, 4096))
+	_, ok := c.read("k", 8192, 100)
+	require.False(t, ok)
+	c.mu.Lock()
+	_, indexed := c.ents["k#0"]
+	c.mu.Unlock()
+	require.False(t, indexed)
+	fillAll(t, c, "k", obj, 0, readCacheUnit)
+	got, ok := c.read("k", 8192, 100)
+	require.True(t, ok)
+	require.Equal(t, obj[8192:8292], got)
 }
