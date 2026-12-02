@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -842,7 +843,15 @@ func TestReadCacheCloseBoundsTheMarkWrite(t *testing.T) {
 	startReady(t, c)
 	require.NoError(t, writeUsageFile(c, 3<<30))
 	c.markMu.Lock() // the write cannot start until this is released
-	t.Cleanup(c.markMu.Unlock)
+	t.Cleanup(func() {
+		// Let the held write finish before the directory is removed.
+		c.markMu.Unlock()
+		require.Eventually(t, func() bool {
+			c.markMu.Lock()
+			defer c.markMu.Unlock()
+			return c.mark == 0
+		}, 5*time.Second, time.Millisecond)
+	})
 	begin := time.Now()
 	report := c.close()
 	require.Less(t, time.Since(begin), readCacheCloseWait+time.Second)
@@ -865,4 +874,39 @@ func TestReadCacheFailedTempCleanupStaysCharged(t *testing.T) {
 	defer c.mu.Unlock()
 	require.Equal(t, padded(readCacheUnit), c.used)
 	require.Len(t, c.debts, 1)
+}
+
+// TestReadCacheRebuildChargesPartialUnitsItCannotRemove leaves a partial unit
+// that cannot be removed: the rebuild charges it as a debt.
+func TestReadCacheRebuildChargesPartialUnitsItCannotRemove(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	c := newTestReadCache(t, 64<<20)
+	sub := filepath.Join(c.dir, "ab")
+	require.NoError(t, os.MkdirAll(sub, 0o700))
+	name := hex.EncodeToString([]byte("k#0")) + "-262144.tmp"
+	require.NoError(t, os.WriteFile(filepath.Join(sub, name), make([]byte, readCacheUnit), 0o600))
+	require.NoError(t, os.Chmod(sub, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(sub, 0o700) })
+	startReady(t, c)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	require.Equal(t, padded(readCacheUnit), c.used)
+	require.Len(t, c.debts, 1)
+}
+
+// TestReadCacheCloseAfterTimeoutDoesNotWaitForTheIndexLock holds the index
+// lock past the close budget: close still returns.
+func TestReadCacheCloseAfterTimeoutDoesNotWaitForTheIndexLock(t *testing.T) {
+	c := newTestReadCache(t, 64<<20)
+	block := make(chan struct{})
+	c.rebuildFn = func() { <-block }
+	c.start()
+	c.mu.Lock()
+	t.Cleanup(func() { c.mu.Unlock(); close(block) })
+	begin := time.Now()
+	report := c.close()
+	require.Less(t, time.Since(begin), readCacheCloseWait+time.Second)
+	require.Contains(t, report, "finished=false")
 }

@@ -658,7 +658,14 @@ func (c *readCache) scanSub(sub string) []scannedUnit {
 			continue
 		}
 		if partial {
-			_ = c.root.Remove(filepath.Join(sub, name))
+			// A partial unit that cannot be removed stays charged as a debt.
+			path := filepath.Join(sub, name)
+			if err := c.removeUnit(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				c.mu.Lock()
+				c.used += padded(ent.size)
+				c.debts = append(c.debts, unlinkDebt{path, padded(ent.size)})
+				c.mu.Unlock()
+			}
 			continue
 		}
 		info, err := de.Info()
@@ -705,10 +712,15 @@ func (c *readCache) close() string {
 	case <-deadline.C:
 		finished = false
 	}
-	// Failed unlinks stay charged for the next process; close does not retry them.
-	c.mu.Lock()
-	used, n := c.used, len(c.ents)
-	c.mu.Unlock()
+	// Failed unlinks stay charged for the next process; close does not retry
+	// them. After a timeout, close does not wait for the index lock either.
+	var used int64
+	n := -1
+	if finished {
+		c.mu.Lock()
+		used, n = c.used, len(c.ents)
+		c.mu.Unlock()
+	}
 	// The exact mark is written only when the rebuild indexed every file and
 	// the write ends within the same budget; otherwise the conservative mark stays.
 	if finished && c.ready.Load() {
