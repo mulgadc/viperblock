@@ -11,8 +11,8 @@ require (
 	github.com/aws/smithy-go v1.28.10
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/minio/crc64nvme v1.1.1
-	github.com/mulgadc/bluebottle v1.26.0
-	github.com/mulgadc/predastore v1.26.0
+	github.com/mulgadc/bluebottle v1.27.0
+	github.com/mulgadc/predastore v1.27.0
 	github.com/stretchr/testify v1.12.1
 	github.com/tidwall/btree v1.8.2
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.72.0
@@ -64,8 +64,8 @@ require (
 	github.com/nats-io/nkeys v0.4.17 // indirect
 	github.com/nats-io/nuid v1.0.1 // indirect
 	github.com/pelletier/go-toml/v2 v2.4.3 // indirect
-	github.com/quic-go/quic-go v0.65.0 // indirect
-	go.etcd.io/bbolt v1.4.3 // indirect
+	github.com/quic-go/quic-go v0.66.0 // indirect
+	go.etcd.io/bbolt v1.5.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/contrib/bridges/otelslog v0.21.0 // indirect
 	go.opentelemetry.io/contrib/instrumentation/runtime v0.72.0 // indirect
