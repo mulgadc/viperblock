@@ -857,8 +857,9 @@ func TestReadCacheFailedTempCleanupStaysCharged(t *testing.T) {
 	startReady(t, c)
 	ukey := "k#0"
 	final := unitPath(ukey, readCacheUnit)
-	require.NoError(t, os.MkdirAll(filepath.Join(c.dir, final+".tmp"), 0o700)) // a directory: open for write fails
-	require.NoError(t, os.WriteFile(filepath.Join(c.dir, final+".tmp", "x"), nil, 0o600)) // and remove fails
+	// A non-empty directory at the temporary name: the open for write fails, and so does the remove.
+	require.NoError(t, os.MkdirAll(filepath.Join(c.dir, final+".tmp"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(c.dir, final+".tmp", "x"), nil, 0o600))
 	require.Error(t, c.put(ukey, make([]byte, readCacheUnit)))
 	c.mu.Lock()
 	defer c.mu.Unlock()
