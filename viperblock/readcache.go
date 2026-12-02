@@ -177,8 +177,9 @@ func readUsageMark(root *os.Root) int64 {
 
 func (c *readCache) start() {
 	c.wg.Go(func() {
-		c.rebuild()
-		c.ready.Store(true)
+		if c.rebuild() {
+			c.ready.Store(true)
+		}
 	})
 }
 
@@ -502,14 +503,22 @@ func (c *readCache) put(ukey string, data []byte) error {
 		return err
 	}
 	tmp := final + ".tmp"
-	if err := c.writeUnit(tmp, data, need); err != nil {
-		_ = c.root.Remove(tmp)
+	// A temporary file that cannot be removed stays charged as a debt.
+	dropTmp := func() {
+		if err := c.removeUnit(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			c.mu.Lock()
+			c.debts = append(c.debts, unlinkDebt{tmp, need})
+			c.mu.Unlock()
+			return
+		}
 		release()
+	}
+	if err := c.writeUnit(tmp, data, need); err != nil {
+		dropTmp()
 		return err
 	}
 	if err := c.root.Rename(tmp, final); err != nil {
-		_ = c.root.Remove(tmp)
-		release()
+		dropTmp()
 		return err
 	}
 	c.mu.Lock()
@@ -595,20 +604,20 @@ type scannedUnit struct {
 }
 
 // rebuild indexes the units a previous process left, oldest first by fill
-// time. It stops early when the cache closes.
-func (c *readCache) rebuild() {
+// time. It stops early when the cache closes, and then reports false.
+func (c *readCache) rebuild() bool {
 	if c.rebuildFn != nil {
 		c.rebuildFn()
 	}
 	var all []scannedUnit
 	for i := range 256 {
 		if c.ctx.Err() != nil {
-			return
+			return false
 		}
 		all = append(all, c.scanSub(fmt.Sprintf("%02x", i))...)
 	}
 	if c.ctx.Err() != nil {
-		return
+		return false
 	}
 	slices.SortFunc(all, func(a, b scannedUnit) int { return a.mod.Compare(b.mod) })
 	c.mu.Lock()
@@ -625,6 +634,7 @@ func (c *readCache) rebuild() {
 	c.mu.Unlock()
 	c.unlink(victims)
 	c.countEvicts(len(victims))
+	return true
 }
 
 // scanSub lists one hash subdirectory. It removes only partial units whose
@@ -685,25 +695,38 @@ func (c *readCache) close() string {
 		return ""
 	}
 	c.cancel()
+	deadline := time.NewTimer(readCacheCloseWait)
+	defer deadline.Stop()
 	done := make(chan struct{})
 	go func() { c.wg.Wait(); close(done) }()
 	finished := true
 	select {
 	case <-done:
-	case <-time.After(readCacheCloseWait):
+	case <-deadline.C:
 		finished = false
 	}
 	// Failed unlinks stay charged for the next process; close does not retry them.
 	c.mu.Lock()
 	used, n := c.used, len(c.ents)
 	c.mu.Unlock()
-	if finished {
-		c.markMu.Lock()
-		if c.writeUsage(used) == nil {
-			c.mark = used
+	// The exact mark is written only when the rebuild indexed every file and
+	// the write ends within the same budget; otherwise the conservative mark stays.
+	if finished && c.ready.Load() {
+		wrote := make(chan struct{})
+		go func() {
+			c.markMu.Lock()
+			if c.writeUsage(used) == nil {
+				c.mark = used
+			}
+			c.markMu.Unlock()
+			close(wrote)
+		}()
+		select {
+		case <-wrote:
+			_ = c.root.Close()
+		case <-deadline.C:
+			finished = false
 		}
-		c.markMu.Unlock()
-		_ = c.root.Close()
 	}
 	return fmt.Sprintf("read cache: hits=%d misses=%d fills=%d fillMiB=%d fillDrops=%d admitSkips=%d evicts=%d guardStops=%d aeadDrops=%d units=%d usedMiB=%d finished=%t",
 		c.hits.Load(), c.misses.Load(), c.fills.Load(), c.fillBytes.Load()>>20, c.fillDrops.Load(), c.admitSkips.Load(),

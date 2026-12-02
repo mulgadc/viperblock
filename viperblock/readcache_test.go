@@ -821,3 +821,47 @@ func TestCloseWithUnlinkDebtReachesTheFlush(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, want, got, "the flush before close reached the backend")
 }
+
+// TestReadCacheCloseKeepsTheMarkWhenTheRebuildDidNotFinish cancels a rebuild
+// before it indexes anything: close must not lower the usage mark to zero.
+func TestReadCacheCloseKeepsTheMarkWhenTheRebuildDidNotFinish(t *testing.T) {
+	c := newTestReadCache(t, 64<<20)
+	require.NoError(t, writeUsageFile(c, 3<<30))
+	c.rebuildFn = func() {} // returns at once; the rebuild then sees the cancel
+	c.cancel()
+	c.start()
+	require.Eventually(t, func() bool { return c.ctx.Err() != nil }, time.Second, time.Millisecond)
+	c.close()
+	require.Equal(t, int64(3<<30), ReadCacheUsageBytes(c.dir))
+}
+
+// TestReadCacheCloseBoundsTheMarkWrite holds the usage write past the close
+// budget: close returns and leaves the earlier mark.
+func TestReadCacheCloseBoundsTheMarkWrite(t *testing.T) {
+	c := newTestReadCache(t, 64<<20)
+	startReady(t, c)
+	require.NoError(t, writeUsageFile(c, 3<<30))
+	c.markMu.Lock() // the write cannot start until this is released
+	t.Cleanup(c.markMu.Unlock)
+	begin := time.Now()
+	report := c.close()
+	require.Less(t, time.Since(begin), readCacheCloseWait+time.Second)
+	require.Contains(t, report, "finished=false")
+	require.Equal(t, int64(3<<30), ReadCacheUsageBytes(c.dir))
+}
+
+// TestReadCacheFailedTempCleanupStaysCharged fails a unit write and the
+// removal of its temporary file: the bytes stay charged as a debt.
+func TestReadCacheFailedTempCleanupStaysCharged(t *testing.T) {
+	c := newTestReadCache(t, 64<<20)
+	startReady(t, c)
+	ukey := "k#0"
+	final := unitPath(ukey, readCacheUnit)
+	require.NoError(t, os.MkdirAll(filepath.Join(c.dir, final+".tmp"), 0o700)) // a directory: open for write fails
+	require.NoError(t, os.WriteFile(filepath.Join(c.dir, final+".tmp", "x"), nil, 0o600)) // and remove fails
+	require.Error(t, c.put(ukey, make([]byte, readCacheUnit)))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	require.Equal(t, padded(readCacheUnit), c.used)
+	require.Len(t, c.debts, 1)
+}
