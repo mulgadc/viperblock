@@ -28,6 +28,7 @@ import (
 	"github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/minio/crc64nvme"
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	"github.com/mulgadc/viperblock/telemetry"
 	"github.com/mulgadc/viperblock/types"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -339,6 +340,8 @@ func newS3Transport(http2 bool) *http.Transport {
 	tr := &http.Transport{
 		Protocols: &protocols,
 		TLSClientConfig: &tls.Config{
+			MinVersion:       tls.VersionTLS13,
+			CurvePreferences: tlsconfig.Curves,
 			// Enable TLS session resumption for faster reconnects
 			ClientSessionCache: tls.NewLRUClientSessionCache(256),
 			NextProtos:         alpn,
