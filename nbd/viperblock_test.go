@@ -1781,3 +1781,86 @@ func TestOpen_PassesFallbackHosts(t *testing.T) {
 	assert.Equal(t, "https://127.0.0.1:8443", got.Host)
 	assert.Equal(t, []string{"https://10.0.0.2:8443", "https://192.168.1.2:8443"}, got.FallbackHosts)
 }
+
+// A kill of nbdkit during a WAL append leaves a partial last record in the
+// newest WAL file. The next Open must succeed and serve every flushed write.
+func TestOpenAfterKilledWALAppendServesEveryFlushedWrite(t *testing.T) {
+	for _, encrypted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encrypted=%t", encrypted), func(t *testing.T) {
+			resetPluginConfigState()
+			t.Cleanup(resetPluginConfigState)
+			resetCounters := func() {
+				mapClaimed.Store(false)
+				mapHeadN.Store(0)
+				mapObjN.Store(0)
+			}
+			resetCounters()
+			t.Cleanup(resetCounters)
+			previousSharding := use_shardwal
+			t.Cleanup(func() { use_shardwal = previousSharding })
+			use_shardwal = false
+
+			var key *masterkey.Key
+			recordSize := 28
+			if encrypted {
+				var raw [masterkey.MasterKeySize]byte
+				for i := range raw {
+					raw[i] = 0x6b
+				}
+				aead, err := masterkey.NewAEAD(raw[:])
+				require.NoError(t, err)
+				key = &masterkey.Key{AEAD: aead, Fingerprint: masterkey.Fingerprint(raw[:])}
+				recordSize = 40
+			}
+
+			root := t.TempDir()
+			seed := newWriteBufferVolume(t, root, 5, key)
+			openWriteBufferWAL(t, seed)
+			blockSize := uint64(seed.BlockSize)
+			recordSize += int(blockSize)
+			flushed := make([]byte, 3*blockSize)
+			for i := range flushed {
+				flushed[i] = byte(i/int(blockSize)*17 + i)
+			}
+			require.NoError(t, seed.WriteAt(0, flushed))
+			require.NoError(t, seed.Flush())
+			walName := filepath.Join(seed.WAL.BaseDir, types.GetFilePath(types.FileTypeWALChunk, seed.WAL.WallNum.Load(), seed.GetVolume()))
+			info, err := os.Stat(walName)
+			require.NoError(t, err)
+			require.Equal(t, int64(seed.WALHeaderSize()+3*recordSize), info.Size())
+			detachWriteBufferVolume(seed)
+
+			// The bytes a killed append leaves: the first part of one record.
+			partial := bytes.Repeat([]byte{0x9d}, recordSize/2)
+			wal, err := os.OpenFile(walName, os.O_APPEND|os.O_WRONLY, 0)
+			require.NoError(t, err)
+			_, err = wal.Write(partial)
+			require.NoError(t, err)
+			require.NoError(t, wal.Close())
+
+			volume, base_dir, size, lease_epoch = seed.GetVolume(), seed.BaseDir, seed.VolumeSize, 6
+			loadedMasterKey = key
+			fileConfig := file.FileConfig{
+				VolumeName: volume, VolumeSize: size, BaseDir: filepath.Join(root, "backend"),
+			}
+			plugin := &ViperBlockPlugin{}
+			opened, err := plugin.open(false, func(cfg *viperblock.VB, _ s3.S3Config) (*viperblock.VB, error) {
+				return viperblock.New(cfg, "file", fileConfig)
+			}, (*viperblock.VB).OpenWAL)
+			require.NoError(t, err, "a partial last WAL record must not stop the open")
+			conn := opened.(*ViperBlockConnection)
+			t.Cleanup(sync.OnceFunc(conn.Close))
+
+			got := make([]byte, len(flushed))
+			require.NoError(t, conn.PRead(got, 0, 0))
+			require.Equal(t, flushed, got)
+
+			// The volume takes and flushes new writes after the recovery.
+			next := bytes.Repeat([]byte{0xc4}, int(blockSize))
+			require.NoError(t, conn.PWrite(next, 3*blockSize, 0))
+			require.NoError(t, conn.Flush(0))
+			require.NoError(t, conn.PRead(got[:blockSize], 3*blockSize, 0))
+			require.Equal(t, next, got[:blockSize])
+		})
+	}
+}
