@@ -389,31 +389,41 @@ func TestStrictRecoveryRefusesPartialLastRecordOfNewestWAL(t *testing.T) {
 	assert.NotContains(t, logs.String(), "bytes_cut")
 }
 
-// A read error that is not an end of file inside a record stays fatal, and
-// so does a file whose length does not match the records that were read.
-func TestRecoveryCutsNothingOnAReadErrorOrAChangedFile(t *testing.T) {
+// A read error at the partial record is not an end of file inside a record,
+// so it stays fatal and the partial record stays in the file.
+func TestRecoveryCutsNothingOnAReadErrorAtThePartialRecord(t *testing.T) {
+	fx := newTornTailVolume(t, true, 3)
+	damaged := appendToFile(t, fx.walNames[0], fx.partialRecord(fx.recordSize/2))
+	reader, _, writes, logs := fx.reader(t, 2)
 	failedRead := errors.New("injected WAL read error")
-	tails := map[string]io.Reader{
-		"readError":   iotest.ErrReader(failedRead),
-		"changedFile": bytes.NewReader(make([]byte, 100)),
-	}
-	for name, tail := range tails {
-		t.Run(name, func(t *testing.T) {
-			fx := newTornTailVolume(t, true, 3)
-			walBytes, err := os.ReadFile(fx.walNames[0])
-			require.NoError(t, err)
-			reader, _, writes, logs := fx.reader(t, 2)
-			// The reader sees two records and then the tail; the file holds three.
-			prefix := walBytes[fx.headerSize : fx.headerSize+2*fx.recordSize]
-			err = reader.recoverLocalWALs(func(path string) ([]Block, uint64, error) {
-				return reader.readWALRecoveryRecords(io.MultiReader(bytes.NewReader(prefix), tail), path)
-			}, true)
-			require.ErrorIs(t, err, ErrIntegrity)
-			checkWALRetained(t, fx.walNames[0], walBytes)
-			assert.Zero(t, writes.count.Load())
-			assert.NotContains(t, logs.String(), "bytes_cut")
-		})
-	}
+	whole := damaged[fx.headerSize : fx.headerSize+3*fx.recordSize]
+	err := reader.recoverLocalWALs(func(path string) ([]Block, uint64, error) {
+		return reader.readWALRecoveryRecords(io.MultiReader(bytes.NewReader(whole), iotest.ErrReader(failedRead)), path)
+	}, true)
+	require.ErrorIs(t, err, ErrIntegrity)
+	require.ErrorIs(t, err, failedRead)
+	checkWALRetained(t, fx.walNames[0], damaged)
+	assert.Zero(t, writes.count.Load())
+	assert.NotContains(t, logs.String(), "bytes_cut")
+}
+
+// A file whose length does not agree with the records that recovery read is
+// not the file that was read, so it is refused and not cut.
+func TestRecoveryCutsNothingWhenTheFileChangedAfterItsRead(t *testing.T) {
+	fx := newTornTailVolume(t, true, 3)
+	walBytes, err := os.ReadFile(fx.walNames[0])
+	require.NoError(t, err)
+	reader, _, writes, logs := fx.reader(t, 2)
+	// The reader sees two records and a partial one; the file holds three.
+	short := walBytes[fx.headerSize : fx.headerSize+2*fx.recordSize+100]
+	err = reader.recoverLocalWALs(func(path string) ([]Block, uint64, error) {
+		return reader.readWALRecoveryRecords(bytes.NewReader(short), path)
+	}, true)
+	require.ErrorIs(t, err, ErrIntegrity)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	checkWALRetained(t, fx.walNames[0], walBytes)
+	assert.Zero(t, writes.count.Load())
+	assert.NotContains(t, logs.String(), "bytes_cut")
 }
 
 // The geometry of a WAL that a kill left on a production host: 6481 whole

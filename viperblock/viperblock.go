@@ -5711,8 +5711,8 @@ func (vb *VB) RecoverLocalWALs() error {
 }
 
 // RecoverLocalWALsCutTornTail is RecoverLocalWALs for a caller that holds the
-// volume lock. It also cuts a partial last record from the newest WAL
-// generation, which a kill of the writer during an append leaves.
+// volume lock and has claimed the map. It also cuts a partial last record
+// from the newest WAL generation, which a killed append leaves.
 func (vb *VB) RecoverLocalWALsCutTornTail() error {
 	return vb.recoverLocalWALs(vb.readWALFileForRecovery, true)
 }
@@ -5765,14 +5765,18 @@ func (vb *VB) recoverLocalWALs(readWAL func(string) ([]Block, uint64, error), cu
 	sort.Strings(walFiles)
 
 	// Only the newest generation can end in a record that a killed append
-	// left partial. A stub shorter than the header is not a generation.
+	// left partial. A stub shorter than the header is not a generation, and
+	// a file that cannot be sized makes this recovery strict.
 	var newest uint64
 	for _, fname := range walFiles {
 		n, ok := walFileNumber(fname)
-		if !ok {
+		if !cutTornTail || !ok {
 			continue
 		}
-		if info, statErr := os.Stat(filepath.Join(walDir, fname)); statErr == nil && info.Size() >= int64(vb.WALHeaderSize()) {
+		info, statErr := os.Stat(filepath.Join(walDir, fname))
+		if statErr != nil {
+			cutTornTail = false
+		} else if info.Size() >= int64(vb.WALHeaderSize()) {
 			newest = max(newest, n)
 		}
 	}
