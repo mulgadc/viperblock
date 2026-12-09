@@ -87,7 +87,7 @@ func TestFormat1ReopenRetainsWALWithBadMidFileRecord(t *testing.T) {
 		err := reader.recoverLocalWALs(func(path string) ([]Block, uint64, error) {
 			require.Equal(t, walName, path)
 			return reader.readWALRecoveryRecords(io.MultiReader(bytes.NewReader(firstRecord), iotest.ErrReader(failedRead)), path)
-		})
+		}, false)
 		assert.ErrorIs(t, err, ErrIntegrity)
 		assert.ErrorIs(t, err, failedRead)
 		checkWALRetained(t, walName, walBytes)
@@ -257,7 +257,7 @@ func TestSealRetainsWALWithDamagedHeader(t *testing.T) {
 			return reader.recoverLocalWALs(func(path string) ([]Block, uint64, error) {
 				require.Equal(t, walName, path)
 				return nil, 0, fmt.Errorf("failed to read WAL header: %w", failedRead)
-			})
+			}, false)
 		})
 		assert.ErrorIs(t, err, failedRead)
 		checkWALRetained(t, walName, walBytes)

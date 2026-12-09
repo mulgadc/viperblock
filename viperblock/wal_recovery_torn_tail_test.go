@@ -3,12 +3,14 @@ package viperblock
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/iotest"
 
 	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/mulgadc/viperblock/types"
@@ -144,11 +146,13 @@ func TestS7_PartialLastWALRecordNeverMakesAVolumeUnmountable(t *testing.T) {
 				newest := fx.walNames[1]
 				appendToFile(t, newest, fx.partialRecord(cut))
 
-				reopened, _, err := fx.volume.open(t, 2)
-				require.NoError(t, err, "ADR-0003:S7: a partial last record must not stop the open")
-				fx.checkFlushedBlocks(t, reopened)
-				_, err = os.Stat(newest)
+				reopened, _, _, _ := fx.reader(t, 2)
+				require.NoError(t, reopened.RecoverLocalWALsCutTornTail(), "ADR-0003:S7: a partial last record must not stop the open")
+				_, err := os.Stat(newest)
 				require.ErrorIs(t, err, os.ErrNotExist, "a replayed WAL is removed once the map is durable")
+				openMapWALs(t, reopened)
+				t.Cleanup(func() { detachConsolidationVolume(reopened) })
+				fx.checkFlushedBlocks(t, reopened)
 			})
 		}
 	}
@@ -170,7 +174,7 @@ func TestRecoveryCutsPartialLastRecordOfNewestWAL(t *testing.T) {
 			// replay, and keeps the files: the state a second kill leaves.
 			reader, fb, _, logs := fx.reader(t, 2)
 			fb.failHead.Store(true)
-			err = reader.RecoverLocalWALs()
+			err = reader.RecoverLocalWALsCutTornTail()
 			require.Error(t, err)
 			require.NotErrorIs(t, err, ErrIntegrity)
 			checkWALRetained(t, newest, whole)
@@ -186,15 +190,17 @@ func TestRecoveryCutsPartialLastRecordOfNewestWAL(t *testing.T) {
 
 			// The second recovery finds whole records only, and cuts nothing.
 			second, _, writes, logs := fx.reader(t, 3)
-			require.NoError(t, second.RecoverLocalWALs())
+			require.NoError(t, second.RecoverLocalWALsCutTornTail())
 			assert.Positive(t, writes.count.Load())
 			assert.NotContains(t, logs.String(), "bytes_cut")
 			fx.checkFlushedBlocks(t, second)
-			assert.Empty(t, walFilesUnder(t, fx.volume.root, fx.volume.name))
+			for _, name := range fx.walNames {
+				assert.NoFileExists(t, name)
+			}
 
 			// A third recovery has nothing to replay and reads the same data.
 			third, _, writes, _ := fx.reader(t, 4)
-			require.NoError(t, third.RecoverLocalWALs())
+			require.NoError(t, third.RecoverLocalWALsCutTornTail())
 			assert.Zero(t, writes.count.Load())
 			fx.checkFlushedBlocks(t, third)
 		})
@@ -207,7 +213,7 @@ func TestRecoveryCutsPartialRecordShorterThanItsSequence(t *testing.T) {
 	fx := newTornTailVolume(t, true, 2)
 	appendToFile(t, fx.walNames[0], fx.partialRecord(7))
 	reader, _, _, logs := fx.reader(t, 2)
-	require.NoError(t, reader.RecoverLocalWALs())
+	require.NoError(t, reader.RecoverLocalWALsCutTornTail())
 	fx.checkFlushedBlocks(t, reader)
 	assert.Contains(t, logs.String(), "bytes_cut=7")
 	assert.Contains(t, logs.String(), "record=2")
@@ -219,7 +225,7 @@ func TestRecoveryCutsPartialRecordShorterThanItsSequence(t *testing.T) {
 func (fx *tornTailVolume) refused(t *testing.T, kept map[string][]byte) error {
 	t.Helper()
 	reader, _, writes, logs := fx.reader(t, 2)
-	err := reader.RecoverLocalWALs()
+	err := reader.RecoverLocalWALsCutTornTail()
 	require.ErrorIs(t, err, ErrIntegrity)
 	for name, want := range kept {
 		checkWALRetained(t, name, want)
@@ -294,15 +300,16 @@ func TestRecoveryRemovesPartialHeaderOfNewestWAL(t *testing.T) {
 	require.NoError(t, os.WriteFile(stub, make([]byte, fx.headerSize-1), 0o600))
 
 	reader, _, _, _ := fx.reader(t, 2)
-	require.NoError(t, reader.RecoverLocalWALs())
+	require.NoError(t, reader.RecoverLocalWALsCutTornTail())
 	fx.checkFlushedBlocks(t, reader)
 	_, err := os.Stat(stub)
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
-// Each shard of the newest sharded generation can end in a partial record,
-// because one flush appends to the shards in parallel.
-func TestRecoveryCutsPartialRecordInAShardOfTheNewestGeneration(t *testing.T) {
+// newTornShardVolume flushes two blocks to a sharded cleartext volume and
+// returns the names of the two shard files that hold them.
+func newTornShardVolume(t *testing.T) (*tornTailVolume, string, string) {
+	t.Helper()
 	volume := newMapVolume(t, 128<<20, nil)
 	writer, _ := volume.engine(t, 1)
 	require.NoError(t, writer.InitMapDeltaCtx(t.Context(), true))
@@ -317,18 +324,96 @@ func TestRecoveryCutsPartialRecordInAShardOfTheNewestGeneration(t *testing.T) {
 		}
 	}
 	t.Cleanup(closeShards)
-	want := bytes.Repeat([]byte{0x3c}, 2*int(writer.BlockSize))
-	require.NoError(t, writer.WriteAt(0, want))
+	fx := &tornTailVolume{
+		volume: volume, want: bytes.Repeat([]byte{0x3c}, 2*int(writer.BlockSize)),
+		headerSize: writer.WALHeaderSize(), recordSize: 28 + int(writer.BlockSize),
+	}
+	require.NoError(t, writer.WriteAt(0, fx.want))
 	require.NoError(t, writer.Flush())
-	fx := &tornTailVolume{volume: volume, recordSize: 28 + int(writer.BlockSize)}
-	first := writer.ShardedWAL.Shards[0].DB.Name()
+	first, second := writer.ShardedWAL.Shards[0].DB.Name(), writer.ShardedWAL.Shards[1].DB.Name()
 	closeShards()
+	return fx, first, second
+}
+
+// Each shard of the newest sharded generation can end in a partial record,
+// because one flush appends to the shards in parallel.
+func TestRecoveryCutsPartialRecordInAShardOfTheNewestGeneration(t *testing.T) {
+	fx, first, _ := newTornShardVolume(t)
 	appendToFile(t, first, fx.partialRecord(fx.recordSize/2))
 
 	reader, _, _, logs := fx.reader(t, 2)
-	require.NoError(t, reader.RecoverLocalWALs())
-	assert.Equal(t, want, readBlocks(t, reader, 0, 2))
+	require.NoError(t, reader.RecoverLocalWALsCutTornTail())
+	fx.checkFlushedBlocks(t, reader)
 	assert.Contains(t, logs.String(), "file="+filepath.Base(first))
+}
+
+// A torn shard is not cut when a sibling shard of the generation is refused:
+// recovery changes no file before it has read them all.
+func TestRecoveryCutsNothingWhenASiblingShardIsRefused(t *testing.T) {
+	fx, torn, sibling := newTornShardVolume(t)
+	tornBytes := appendToFile(t, torn, fx.partialRecord(fx.recordSize/2))
+	damaged, err := os.ReadFile(sibling)
+	require.NoError(t, err)
+	damaged[len(damaged)-1] ^= 0x80
+	require.NoError(t, os.WriteFile(sibling, damaged, 0o600))
+
+	err = fx.refused(t, map[string][]byte{torn: tornBytes, sibling: damaged})
+	require.NotErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+// A failed rotation can leave a stub shorter than the header under a higher
+// number, while the appends continue in the generation below it.
+func TestRecoveryCutsPartialRecordBelowAHigherNumberedStub(t *testing.T) {
+	fx := newTornTailVolume(t, true, 3)
+	stub := filepath.Join(filepath.Dir(fx.walNames[0]), "wal.00000099.bin")
+	require.NoError(t, os.WriteFile(stub, make([]byte, fx.headerSize-1), 0o600))
+	appendToFile(t, fx.walNames[0], fx.partialRecord(fx.recordSize/2))
+
+	reader, _, _, logs := fx.reader(t, 2)
+	require.NoError(t, reader.RecoverLocalWALsCutTornTail())
+	fx.checkFlushedBlocks(t, reader)
+	assert.Contains(t, logs.String(), "bytes_cut")
+	assert.NoFileExists(t, stub)
+}
+
+// The recovery that does not hold the volume lock keeps the strict rule.
+func TestStrictRecoveryRefusesPartialLastRecordOfNewestWAL(t *testing.T) {
+	fx := newTornTailVolume(t, true, 3)
+	damaged := appendToFile(t, fx.walNames[0], fx.partialRecord(fx.recordSize/2))
+	reader, _, writes, logs := fx.reader(t, 2)
+	err := reader.RecoverLocalWALs()
+	require.ErrorIs(t, err, ErrIntegrity)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	checkWALRetained(t, fx.walNames[0], damaged)
+	assert.Zero(t, writes.count.Load())
+	assert.NotContains(t, logs.String(), "bytes_cut")
+}
+
+// A read error that is not an end of file inside a record stays fatal, and
+// so does a file whose length does not match the records that were read.
+func TestRecoveryCutsNothingOnAReadErrorOrAChangedFile(t *testing.T) {
+	failedRead := errors.New("injected WAL read error")
+	tails := map[string]io.Reader{
+		"readError":   iotest.ErrReader(failedRead),
+		"changedFile": bytes.NewReader(make([]byte, 100)),
+	}
+	for name, tail := range tails {
+		t.Run(name, func(t *testing.T) {
+			fx := newTornTailVolume(t, true, 3)
+			walBytes, err := os.ReadFile(fx.walNames[0])
+			require.NoError(t, err)
+			reader, _, writes, logs := fx.reader(t, 2)
+			// The reader sees two records and then the tail; the file holds three.
+			prefix := walBytes[fx.headerSize : fx.headerSize+2*fx.recordSize]
+			err = reader.recoverLocalWALs(func(path string) ([]Block, uint64, error) {
+				return reader.readWALRecoveryRecords(io.MultiReader(bytes.NewReader(prefix), tail), path)
+			}, true)
+			require.ErrorIs(t, err, ErrIntegrity)
+			checkWALRetained(t, fx.walNames[0], walBytes)
+			assert.Zero(t, writes.count.Load())
+			assert.NotContains(t, logs.String(), "bytes_cut")
+		})
+	}
 }
 
 // The geometry of a WAL that a kill left on a production host: 6481 whole
@@ -341,7 +426,7 @@ func TestRecoveryOfAWALWithTheShapeOfAKilledProductionAppend(t *testing.T) {
 	require.Len(t, torn, size)
 
 	reader, _, _, logs := fx.reader(t, 2)
-	require.NoError(t, reader.RecoverLocalWALs())
+	require.NoError(t, reader.RecoverLocalWALsCutTornTail())
 	fx.checkFlushedBlocks(t, reader)
 	assert.Contains(t, logs.String(), fmt.Sprintf("record=%d", records))
 	assert.Contains(t, logs.String(), fmt.Sprintf("bytes_cut=%d", partial))

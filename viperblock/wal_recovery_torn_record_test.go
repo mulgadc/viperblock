@@ -118,7 +118,7 @@ func TestFormat2ReopenStopsOnReadErrorAfterValidRecord(t *testing.T) {
 		require.Equal(t, walName, path)
 		records := bytes.NewReader(walBytes[reader.WALHeaderSize():])
 		return reader.readWALRecoveryRecords(io.MultiReader(records, iotest.ErrReader(failedRead)), path)
-	})
+	}, false)
 	require.ErrorIs(t, err, ErrIntegrity)
 	require.ErrorIs(t, err, failedRead)
 	require.Zero(t, writes.count.Load())

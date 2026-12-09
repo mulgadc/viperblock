@@ -5523,7 +5523,7 @@ func (vb *VB) loadLiveCheckpointCtx(ctx context.Context) error {
 
 // readWALFileForRecovery opens a WAL file read-only and returns all its blocks.
 // Every format rejects an incomplete or invalid record with ErrIntegrity, so
-// recovery never replays a prefix and drops the rest.
+// the caller decides what a file that ends inside a record means.
 func (vb *VB) readWALFileForRecovery(filename string) ([]Block, uint64, error) {
 	f, err := os.Open(filename)
 	if err != nil {
@@ -5570,6 +5570,9 @@ func (vb *VB) checkWALHeader(header []byte, filename string) error {
 	return nil
 }
 
+// readWALRecoveryRecords reads records until a clean end of file. With a
+// record read error it also returns the records before it, which all passed
+// their check; with any other error it returns no record.
 func (vb *VB) readWALRecoveryRecords(f io.Reader, filename string) ([]Block, uint64, error) {
 	var blocks []Block
 	var maxSeqNum uint64
@@ -5587,7 +5590,7 @@ func (vb *VB) readWALRecoveryRecords(f io.Reader, filename string) ([]Block, uin
 				if err == io.EOF {
 					break
 				}
-				return nil, 0, fmt.Errorf("readWALFileForRecovery: %s: %w: read record: %w", filename, ErrIntegrity, err)
+				return blocks, maxSeqNum, fmt.Errorf("readWALFileForRecovery: %s: %w: read record: %w", filename, ErrIntegrity, err)
 			}
 
 			seqNum := binary.BigEndian.Uint64(record[0:8])
@@ -5622,7 +5625,7 @@ func (vb *VB) readWALRecoveryRecords(f io.Reader, filename string) ([]Block, uin
 		record := make([]byte, recordSize)
 		if _, err := io.ReadFull(f, record); err != nil {
 			if err != io.EOF {
-				return nil, 0, fmt.Errorf("readWALFileForRecovery: %s: %w: read record: %w", filename, ErrIntegrity, err)
+				return blocks, maxSeqNum, fmt.Errorf("readWALFileForRecovery: %s: %w: read record: %w", filename, ErrIntegrity, err)
 			}
 			break
 		}
@@ -5651,14 +5654,78 @@ func (vb *VB) readWALRecoveryRecords(f io.Reader, filename string) ([]Block, uin
 	return blocks, maxSeqNum, nil
 }
 
+// walFileNumber returns the generation number in a chunk WAL file name,
+// which is wal.<number>.bin or wal.<number>.shard_<nn>.bin.
+func walFileNumber(name string) (uint64, bool) {
+	parts := strings.Split(name, ".")
+	if len(parts) < 3 || parts[0] != "wal" {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(parts[1], 10, 64)
+	return n, err == nil
+}
+
+// cutPartialWALTail truncates a WAL file that holds wholeRecords records and
+// then a part of one, to its last record boundary. The cut is not synced: a
+// lost cut leaves the same partial record for the next recovery.
+func (vb *VB) cutPartialWALTail(filename string, wholeRecords int) error {
+	f, err := os.OpenFile(filename, os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("open WAL file to cut its partial record: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat WAL file to cut its partial record: %w", err)
+	}
+	recordSize := int64(28) + int64(vb.BlockSize)
+	if vb.EncryptionEnabled {
+		recordSize = int64(40) + int64(vb.BlockSize)
+	}
+	boundary := int64(vb.WALHeaderSize()) + int64(wholeRecords)*recordSize
+	tail := info.Size() - boundary
+	// Any other length means the file is not the one recovery read.
+	if tail <= 0 || tail >= recordSize {
+		return fmt.Errorf("WAL file is %d bytes, not %d records and a partial record", info.Size(), wholeRecords)
+	}
+	attrs := []any{"volume", vb.VolumeName, "file", filepath.Base(filename), "record", wholeRecords, "bytes_cut", tail, "record_size", recordSize}
+	if tail >= 8 {
+		var seq [8]byte
+		if _, err := f.ReadAt(seq[:], boundary); err != nil {
+			return fmt.Errorf("read partial WAL record: %w", err)
+		}
+		attrs = append(attrs, "seq", binary.BigEndian.Uint64(seq[:]))
+	}
+	vb.logger().Warn("WAL recovery: cutting a partial record at the end of the newest WAL file", attrs...)
+	if err := f.Truncate(boundary); err != nil {
+		return fmt.Errorf("cut partial WAL record: %w", err)
+	}
+	return nil
+}
+
 // RecoverLocalWALs scans for orphaned WAL files left behind by a crash and replays
 // valid blocks into S3 chunks via createChunkFile. This must be called between
 // LoadBlockState() and OpenWAL() during boot to prevent data loss.
 func (vb *VB) RecoverLocalWALs() error {
-	return vb.recoverLocalWALs(vb.readWALFileForRecovery)
+	return vb.recoverLocalWALs(vb.readWALFileForRecovery, false)
 }
 
-func (vb *VB) recoverLocalWALs(readWAL func(string) ([]Block, uint64, error)) (err error) {
+// RecoverLocalWALsCutTornTail is RecoverLocalWALs for a caller that holds the
+// volume lock. It also cuts a partial last record from the newest WAL
+// generation, which a kill of the writer during an append leaves.
+func (vb *VB) RecoverLocalWALsCutTornTail() error {
+	return vb.recoverLocalWALs(vb.readWALFileForRecovery, true)
+}
+
+// tornWAL is a WAL file that ends inside a record, with the count of whole
+// records before it and the error its read returned.
+type tornWAL struct {
+	name    string
+	records int
+	err     error
+}
+
+func (vb *VB) recoverLocalWALs(readWAL func(string) ([]Block, uint64, error), cutTornTail bool) (err error) {
 	start := time.Now()
 	defer func() {
 		outcome := "success"
@@ -5697,6 +5764,20 @@ func (vb *VB) recoverLocalWALs(readWAL func(string) ([]Block, uint64, error)) (e
 
 	sort.Strings(walFiles)
 
+	// Only the newest generation can end in a record that a killed append
+	// left partial. A stub shorter than the header is not a generation.
+	var newest uint64
+	for _, fname := range walFiles {
+		n, ok := walFileNumber(fname)
+		if !ok {
+			continue
+		}
+		if info, statErr := os.Stat(filepath.Join(walDir, fname)); statErr == nil && info.Size() >= int64(vb.WALHeaderSize()) {
+			newest = max(newest, n)
+		}
+	}
+	var torn []tornWAL
+
 	vb.logger().Info("WAL recovery: found orphaned WAL files", "count", len(walFiles))
 
 	// Read all valid blocks from all WAL files
@@ -5707,6 +5788,12 @@ func (vb *VB) recoverLocalWALs(readWAL func(string) ([]Block, uint64, error)) (e
 	for _, fname := range walFiles {
 		fullPath := filepath.Join(walDir, fname)
 		blocks, fileMaxSeq, err := readWAL(fullPath)
+		// An end of file inside a record shows that every record before it
+		// passed its check. The cut waits until every file has been read.
+		if n, ok := walFileNumber(fname); cutTornTail && ok && n == newest && errors.Is(err, ErrIntegrity) && errors.Is(err, io.ErrUnexpectedEOF) {
+			torn = append(torn, tornWAL{name: fname, records: len(blocks), err: err})
+			err = nil
+		}
 		if err != nil {
 			// An integrity failure on a recovered WAL is fail-closed: the
 			// tampered or torn file may hold the only durable copy of writes
@@ -5731,6 +5818,12 @@ func (vb *VB) recoverLocalWALs(readWAL func(string) ([]Block, uint64, error)) (e
 		successFiles = append(successFiles, fname)
 		allBlocks = append(allBlocks, blocks...)
 		maxSeqNum = max(maxSeqNum, fileMaxSeq)
+	}
+
+	for _, t := range torn {
+		if cutErr := vb.cutPartialWALTail(filepath.Join(walDir, t.name), t.records); cutErr != nil {
+			return fmt.Errorf("WAL recovery: integrity failure in %s: %w", t.name, errors.Join(t.err, cutErr))
+		}
 	}
 
 	if len(allBlocks) == 0 {
