@@ -268,6 +268,13 @@ On startup, `RecoverLocalWALs()` scans for unconsolidated WAL files:
 
 A format-2 volume commits the replay as a delta and head, and removes the replayed files only once that commit is durable; a failed commit fails the open and keeps them.
 
+A record that cannot be read in full, or that fails its AEAD or CRC check, fails recovery and keeps every WAL file.
+There is one exception, and only the NBD plugin open uses it, through `RecoverLocalWALsCutTornTail()`, because it holds the volume lock.
+A kill of the writer during an append leaves a part of one record at the end of the newest WAL generation, and no flush that covers that record returned.
+After recovery has read every file, it truncates such a file to its last record boundary, logs a warning with the volume, file, record index, sequence and bytes cut, and replays the whole records.
+The newest generation is the highest number among the files that are not shorter than the header; each shard of that generation is eligible.
+A partial record in an older generation, a bad record in any position and a bad header stay fatal, and `RecoverLocalWALs()` stays strict for every other caller.
+
 ---
 
 # 6. Sharded WAL

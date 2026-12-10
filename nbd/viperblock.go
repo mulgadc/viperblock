@@ -543,7 +543,9 @@ func (p *ViperBlockPlugin) open(readonly bool,
 		return &ViperBlockConnection{}, nbdkit.PluginError{Errmsg: fmt.Sprintf("Could not claim block map: %v", err)}
 	}
 
-	err = vb.RecoverLocalWALs()
+	// This Open holds the volume lock and has claimed the map, so a writer
+	// that still appends to this WAL is fenced.
+	err = vb.RecoverLocalWALsCutTornTail()
 	if err != nil {
 		return &ViperBlockConnection{}, nbdkit.PluginError{Errmsg: fmt.Sprintf("Could not recover local WALs: %v", err)}
 	}
