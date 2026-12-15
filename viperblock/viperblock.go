@@ -6626,9 +6626,7 @@ func (vb *VB) persistStateLocal(highWater uint64) ([]byte, uint64, error) {
 	// identity), which differs from the seal-time hash for volume A.
 	persisted := jsonData
 	if vb.EncryptionEnabled {
-		nonce := makeNonce(state.StateSeqNum, vb.VolumeUUID, DomainVBStateMeta)
-		aad := makeMetaAAD(vb.volumeNameHash, "vbstate", state.StateSeqNum)
-		persisted = sealMeta(vb.aead, jsonData, aad, nonce)
+		persisted = sealVBState(vb.aead, vb.volumeNameHash, vb.VolumeUUID, state.StateSeqNum, jsonData)
 	}
 
 	filename := fmt.Sprintf("%s/%s", vb.BaseDir, types.GetFilePath(types.FileTypeConfig, 0, vb.GetVolume()))
@@ -6637,6 +6635,14 @@ func (vb *VB) persistStateLocal(highWater uint64) ([]byte, uint64, error) {
 	}
 
 	return persisted, state.SeqNum, nil
+}
+
+// sealVBState wraps VBState JSON in the metadata envelope. The nonce comes
+// from stateSeqNum and volumeUUID, so each call needs a fresh stateSeqNum.
+func sealVBState(aead cipher.AEAD, volumeNameHash [32]byte, volumeUUID [4]byte, stateSeqNum uint64, jsonData []byte) []byte {
+	nonce := makeNonce(stateSeqNum, volumeUUID, DomainVBStateMeta)
+	aad := makeMetaAAD(volumeNameHash, "vbstate", stateSeqNum)
+	return sealMeta(aead, jsonData, aad, nonce)
 }
 
 // pushStateToBackend writes pre-marshaled VBState bytes to the backend (S3
@@ -7101,6 +7107,38 @@ func (vb *VB) LoadStateRequestCtx(ctx context.Context, filename string) (state V
 	return state, err
 }
 
+// openVBState verifies a sealed VBState envelope and returns its payload.
+// retryable reports a truncation-shaped failure; a key mismatch or a bad tag
+// is not retryable.
+func openVBState(aead cipher.AEAD, keyFingerprint, volumeName string, volumeNameHash [32]byte, blob []byte) (payload []byte, retryable bool, err error) {
+	payload, tag, splitErr := splitEnvelope(blob)
+	if splitErr != nil {
+		// A malformed envelope is what a partially-served/truncated blob
+		// looks like from here, not necessarily tampering — retryable.
+		return nil, true, fmt.Errorf("%w: %w: VBState envelope: %w", ErrIntegrity, ErrStateTorn, splitErr)
+	}
+	var peek struct {
+		VolumeUUID     [4]byte `json:"VolumeUUID"`
+		StateSeqNum    uint64  `json:"StateSeqNum"`
+		KeyFingerprint string  `json:"KeyFingerprint"`
+	}
+	if err := json.Unmarshal(payload, &peek); err != nil {
+		// Same reasoning as the envelope split above: truncation-shaped.
+		return nil, true, fmt.Errorf("%w: %w: VBState peek parse: %w", ErrIntegrity, ErrStateTorn, err)
+	}
+	if peek.KeyFingerprint != keyFingerprint {
+		return nil, false, fmt.Errorf("%w: volume %s sealed under key %s, supplied key is %s",
+			ErrEncryptionMismatch, volumeName, peek.KeyFingerprint, keyFingerprint)
+	}
+	nonce := makeNonce(peek.StateSeqNum, peek.VolumeUUID, DomainVBStateMeta)
+	aad := makeMetaAAD(volumeNameHash, "vbstate", peek.StateSeqNum)
+	if err := verifyMeta(aead, payload, tag, aad, nonce); err != nil {
+		// A genuine tag-verify failure is fail-closed, not retried.
+		return nil, false, fmt.Errorf("%w: VBState tag verify: %w", ErrIntegrity, err)
+	}
+	return payload, false, nil
+}
+
 // loadStateAttemptCtx performs a single VBState read-and-parse attempt,
 // either from filename (if non-empty) or from vb.Backend, and reports
 // whether a failure is transient/truncation-shaped and therefore safe to
@@ -7137,30 +7175,9 @@ func (vb *VB) loadStateAttemptCtx(ctx context.Context, filename string) (state V
 	// so a wrong-key open surfaces as ErrEncryptionMismatch (with both
 	// fingerprints in the error) rather than the generic "tag verify failed".
 	if vb.EncryptionEnabled {
-		payload, tag, splitErr := splitEnvelope(jsonData)
-		if splitErr != nil {
-			// A malformed envelope is what a partially-served/truncated blob
-			// looks like from here, not necessarily tampering — retryable.
-			return state, true, fmt.Errorf("%w: %w: VBState envelope: %w", ErrIntegrity, ErrStateTorn, splitErr)
-		}
-		var peek struct {
-			VolumeUUID     [4]byte `json:"VolumeUUID"`
-			StateSeqNum    uint64  `json:"StateSeqNum"`
-			KeyFingerprint string  `json:"KeyFingerprint"`
-		}
-		if err := json.Unmarshal(payload, &peek); err != nil {
-			// Same reasoning as the envelope split above: truncation-shaped.
-			return state, true, fmt.Errorf("%w: %w: VBState peek parse: %w", ErrIntegrity, ErrStateTorn, err)
-		}
-		if peek.KeyFingerprint != vb.MasterKey.Fingerprint {
-			return state, false, fmt.Errorf("%w: volume %s sealed under key %s, supplied key is %s",
-				ErrEncryptionMismatch, vb.VolumeName, peek.KeyFingerprint, vb.MasterKey.Fingerprint)
-		}
-		nonce := makeNonce(peek.StateSeqNum, peek.VolumeUUID, DomainVBStateMeta)
-		aad := makeMetaAAD(vb.volumeNameHash, "vbstate", peek.StateSeqNum)
-		if err := verifyMeta(vb.aead, payload, tag, aad, nonce); err != nil {
-			// A genuine tag-verify failure is fail-closed, not retried.
-			return state, false, fmt.Errorf("%w: VBState tag verify: %w", ErrIntegrity, err)
+		payload, retryable, err := openVBState(vb.aead, vb.MasterKey.Fingerprint, vb.VolumeName, vb.volumeNameHash, jsonData)
+		if err != nil {
+			return state, retryable, err
 		}
 		jsonData = payload
 	}
