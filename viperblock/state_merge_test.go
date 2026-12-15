@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/mulgadc/viperblock/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -86,15 +87,38 @@ func TestMergeRestoredState_EngineIssuesHigherSeqNums(t *testing.T) {
 	headers := []byte{}
 	require.NoError(t, vb.Backend.Write(types.FileTypeConfig, 0, &headers, &out))
 	require.NoError(t, vb.LoadState())
+	afterOpen := readSealedState(t, vb, key)
 
 	start, err := vb.reserveSeqNum(context.Background(), 1)
 	require.NoError(t, err)
 	require.NoError(t, vb.SaveState())
-	for _, in := range [][]byte{older, newer} {
-		s := mustState(t, in)
-		assert.GreaterOrEqual(t, start, s.SeqNumHighWater)
-		assert.Greater(t, vb.nextStateSeqNum.Load(), s.StateSeqNum)
+	afterSave := readSealedState(t, vb, key)
+
+	// The seal nonce is makeNonce(StateSeqNum, VolumeUUID), so a strictly higher
+	// persisted StateSeqNum with the same VolumeUUID gives a new nonce.
+	o, n, m := mustState(t, older), mustState(t, newer), mustState(t, out)
+	prev := m
+	for _, seal := range []VBState{afterOpen, afterSave} {
+		assert.Equal(t, m.VolumeUUID, seal.VolumeUUID)
+		assert.Greater(t, seal.StateSeqNum, prev.StateSeqNum)
+		assert.Greater(t, seal.StateSeqNum, o.StateSeqNum)
+		assert.Greater(t, seal.StateSeqNum, n.StateSeqNum)
+		prev = seal
 	}
+	for _, s := range []VBState{o, n} {
+		assert.GreaterOrEqual(t, start, s.SeqNumHighWater)
+	}
+}
+
+// readSealedState reads the persisted config.json and checks that it opens
+// under its own StateSeqNum before it returns the decoded state.
+func readSealedState(t *testing.T, vb *VB, key *masterkey.Key) VBState {
+	t.Helper()
+	blob, err := vb.Backend.Read(types.FileTypeConfig, 0, 0, 0)
+	require.NoError(t, err)
+	_, _, err = openVBState(key.AEAD, key.Fingerprint, vb.VolumeName, computeVolumeNameHash(vb.VolumeName), blob)
+	require.NoError(t, err)
+	return mustState(t, blob)
 }
 
 func TestMergeRestoredState_Rejects(t *testing.T) {
