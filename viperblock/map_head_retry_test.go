@@ -61,25 +61,36 @@ func TestVolumeOpenWaitsOutMapHeadLeaderChange(t *testing.T) {
 	require.Equal(t, int64(4), queries.Load(), "three failed lookups, then the one that answered")
 }
 
-// BenchmarkReadLatestMapHead measures map-head discovery on volume open when
-// the authority answers the first lookup, the common case.
+// BenchmarkReadLatestMapHead measures map-head discovery on volume open: the
+// common case, where the authority answers the first lookup, and the leader
+// change case, where three lookups fail with the observed 503 first.
 func BenchmarkReadLatestMapHead(b *testing.B) {
 	logger := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	b.Cleanup(func() { slog.SetDefault(logger) })
-	mv := newMapVolume(b, volumeSize, nil)
-	seed, _ := mv.create(b, 5)
-	seed.Detach()
-	vb, _ := mv.engine(b, 6)
-	vb.Backend = leaderChangeAuthority{
-		omitMapEpochFromList: omitMapEpochFromList{Backend: vb.Backend},
-		fail:                 &atomic.Int64{},
-	}
-	require.NoError(b, vb.LoadState())
-	ctx := context.Background()
-	for b.Loop() {
-		if _, _, err := vb.readLatestMapHead(ctx); err != nil {
-			b.Fatal(err)
-		}
+	for _, tc := range []struct {
+		name  string
+		fails int64
+	}{{"answered", 0}, {"after-leader-change", 3}} {
+		b.Run(tc.name, func(b *testing.B) {
+			mv := newMapVolume(b, volumeSize, nil)
+			seed, _ := mv.create(b, 5)
+			seed.Detach()
+			vb, _ := mv.engine(b, 6)
+			fail := &atomic.Int64{}
+			vb.Backend = leaderChangeAuthority{
+				omitMapEpochFromList: omitMapEpochFromList{Backend: vb.Backend},
+				fail:                 fail, failErr: errLeaderChange,
+			}
+			require.NoError(b, vb.LoadState())
+			ctx := context.Background()
+			for b.Loop() {
+				fail.Store(tc.fails)
+				// The base fails the leader change case; the tests own correctness.
+				if _, _, err := vb.readLatestMapHead(ctx); err != nil && !errors.Is(err, ErrMapHeadAuthority) {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
