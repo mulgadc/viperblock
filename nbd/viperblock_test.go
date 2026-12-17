@@ -1864,3 +1864,74 @@ func TestOpenAfterKilledWALAppendServesEveryFlushedWrite(t *testing.T) {
 		})
 	}
 }
+
+// electingAuthority answers the map-head lookup with the 503 predastore sends
+// while its meta raft has no leader, then from the listing once one is elected.
+type electingAuthority struct {
+	types.Backend
+	fail    *atomic.Int64
+	lookups *atomic.Int64
+}
+
+func (electingAuthority) MapHeadAuthorityRequired() bool { return true }
+
+func (b electingAuthority) LatestMapHeadCtx(ctx context.Context, prefix string) (string, error) {
+	b.lookups.Add(1)
+	if b.fail.Add(-1) >= 0 {
+		return "", errors.New("operation error S3: ListObjectsV2, exceeded maximum number of attempts, 3, " +
+			"https response error StatusCode: 503, api error ServiceUnavailable: Map-head authority unavailable")
+	}
+	keys, err := b.ListObjectsCtx(ctx, strings.TrimSuffix(prefix, "head."))
+	if err != nil {
+		return "", err
+	}
+	var latest string
+	for _, key := range keys {
+		if strings.HasPrefix(key, prefix) {
+			latest = max(latest, key)
+		}
+	}
+	return latest, nil
+}
+
+func TestOpenWaitsOutMapHeadLeaderChange(t *testing.T) {
+	resetPluginConfigState()
+	t.Cleanup(resetPluginConfigState)
+	resetCounters := func() {
+		mapClaimed.Store(false)
+		mapHeadN.Store(0)
+		mapObjN.Store(0)
+	}
+	resetCounters()
+	t.Cleanup(resetCounters)
+
+	root := t.TempDir()
+	seed := newWriteBufferVolume(t, root, 5, nil)
+	openWriteBufferWAL(t, seed)
+	written := bytes.Repeat([]byte{0x5a}, int(seed.BlockSize))
+	require.NoError(t, seed.Write(0, written))
+	require.NoError(t, seed.DrainToBackend())
+	detachWriteBufferVolume(seed)
+
+	volume, base_dir, size, lease_epoch = seed.GetVolume(), seed.BaseDir, seed.VolumeSize, 6
+	fileConfig := file.FileConfig{VolumeName: volume, VolumeSize: size, BaseDir: filepath.Join(root, "backend")}
+	fail, lookups := &atomic.Int64{}, &atomic.Int64{}
+	fail.Store(2)
+	electing := func(cfg *viperblock.VB, _ s3.S3Config) (*viperblock.VB, error) {
+		vb, err := viperblock.New(cfg, "file", fileConfig)
+		if err == nil {
+			vb.Backend = electingAuthority{Backend: vb.Backend, fail: fail, lookups: lookups}
+		}
+		return vb, err
+	}
+
+	conn, err := (&ViperBlockPlugin{}).open(false, electing, (*viperblock.VB).OpenWAL)
+	require.NoError(t, err, "a one-second leader change must not refuse the export")
+	opened := conn.(*ViperBlockConnection)
+	t.Cleanup(sync.OnceFunc(opened.Close))
+	require.Greater(t, lookups.Load(), int64(2), "the open looked again after the failed lookups")
+
+	got := make([]byte, len(written))
+	require.NoError(t, opened.PRead(got, 0, 0))
+	require.Equal(t, written, got)
+}
