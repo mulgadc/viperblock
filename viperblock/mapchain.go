@@ -647,7 +647,7 @@ func (vb *VB) authoritativeMapHead(ctx context.Context) ([2]uint64, error) {
 	}
 	epoch, id, ok := parseMapObjectKey(key, mapHeadPrefix)
 	if !ok || epoch == 0 || key != vb.VolumeName+"/"+mapObjectKey(mapHeadPrefix, epoch, id) {
-		return [2]uint64{}, fmt.Errorf("%w: invalid key %q", ErrMapHeadAuthority, key)
+		return [2]uint64{}, fmt.Errorf("%w: %w: invalid key %q", ErrMapHeadAuthority, types.ErrBackendNonRetryable, key)
 	}
 	return [2]uint64{epoch, id}, nil
 }
@@ -740,7 +740,7 @@ func (vb *VB) awaitAuthoritativeMapHead(ctx context.Context) ([2]uint64, error) 
 	}
 	for attempt := 1; ; attempt++ {
 		head, err := vb.authoritativeMapHead(ctx)
-		if err == nil || errors.Is(err, types.ErrBackendNonRetryable) ||
+		if err == nil || errors.Is(err, ErrMapHeadMissing) || errors.Is(err, types.ErrBackendNonRetryable) ||
 			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 			return head, err
 		}

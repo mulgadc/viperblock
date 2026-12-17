@@ -20,11 +20,13 @@ var errLeaderChange = errors.New("operation error S3: ListObjectsV2, exceeded ma
 
 // leaderChangeAuthority fails the first `fail` map-head lookups with failErr,
 // then answers from the listing, as an authority does once a leader is elected.
-// When cancel is set it is called on lookup number cancelAt.
+// A failing lookup returns failKey with failErr. When cancel is set it is
+// called on lookup number cancelAt.
 type leaderChangeAuthority struct {
 	omitMapEpochFromList
 
 	fail     *atomic.Int64
+	failKey  string
 	failErr  error
 	cancel   context.CancelFunc
 	cancelAt int64
@@ -35,7 +37,7 @@ func (b leaderChangeAuthority) LatestMapHeadCtx(ctx context.Context, prefix stri
 		b.cancel()
 	}
 	if b.fail.Add(-1) >= 0 {
-		return "", b.failErr
+		return b.failKey, b.failErr
 	}
 	inner := b.omitMapEpochFromList
 	inner.queries = nil
@@ -77,20 +79,25 @@ func TestVolumeOpenWaitsOutMapHeadLeaderChange(t *testing.T) {
 }
 
 func TestVolumeOpenStopsOnDeterministicMapHeadError(t *testing.T) {
+	forbidden := fmt.Errorf("%w: 403 Forbidden", types.ErrBackendNonRetryable)
 	for _, tc := range []struct {
 		name string
+		key  string
 		err  error
+		want error
 	}{
-		{"non-retryable", fmt.Errorf("%w: 403 Forbidden", types.ErrBackendNonRetryable)},
-		{"canceled", context.Canceled},
-		{"deadline", context.DeadlineExceeded},
+		{name: "non-retryable", err: forbidden, want: forbidden},
+		{name: "canceled", err: context.Canceled, want: context.Canceled},
+		{name: "deadline", err: context.DeadlineExceeded, want: context.DeadlineExceeded},
+		{name: "confirmed missing", want: ErrMapHeadMissing},
+		{name: "invalid key", key: "vol-map/map/head.zzz", want: types.ErrBackendNonRetryable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			successor, _, queries := electingSuccessor(t, newLeaderChangeVolume(t), 100, tc.err)
+			successor, authority, queries := electingSuccessor(t, newLeaderChangeVolume(t), 100, tc.err)
+			authority.failKey = tc.key
 
 			err := successor.LoadStateAndLiveCheckpointCtx(t.Context())
-			require.ErrorIs(t, err, ErrMapHeadAuthority)
-			require.ErrorIs(t, err, tc.err)
+			require.ErrorIs(t, err, tc.want)
 			require.Equal(t, int64(1), queries.Load())
 		})
 	}
