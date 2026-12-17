@@ -647,7 +647,7 @@ func (vb *VB) authoritativeMapHead(ctx context.Context) ([2]uint64, error) {
 	}
 	epoch, id, ok := parseMapObjectKey(key, mapHeadPrefix)
 	if !ok || epoch == 0 || key != vb.VolumeName+"/"+mapObjectKey(mapHeadPrefix, epoch, id) {
-		return [2]uint64{}, fmt.Errorf("%w: invalid key %q", ErrMapHeadAuthority, key)
+		return [2]uint64{}, fmt.Errorf("%w: %w: invalid key %q", ErrMapHeadAuthority, types.ErrBackendNonRetryable, key)
 	}
 	return [2]uint64{epoch, id}, nil
 }
@@ -724,6 +724,39 @@ func (vb *VB) newestListedMapHead(ctx context.Context) ([2]uint64, error) {
 	return newest, nil
 }
 
+// A predastore meta-raft election answers the lookup with 503 for about a
+// second (1.12 s measured); open waits it out within mapHeadAuthorityTimeout.
+const (
+	mapHeadRetryInitialBackoff = 100 * time.Millisecond
+	mapHeadRetryMaxBackoff     = time.Second
+)
+
+// awaitAuthoritativeMapHead repeats a lookup that failed transiently until it
+// answers, fails deterministically, or ctx ends.
+func (vb *VB) awaitAuthoritativeMapHead(ctx context.Context) ([2]uint64, error) {
+	backoff := vb.mapHeadRetryBackoff
+	if backoff <= 0 {
+		backoff = mapHeadRetryInitialBackoff
+	}
+	for attempt := 1; ; attempt++ {
+		head, err := vb.authoritativeMapHead(ctx)
+		if err == nil || errors.Is(err, ErrMapHeadMissing) || errors.Is(err, types.ErrBackendNonRetryable) ||
+			errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			return head, err
+		}
+		vb.logger().WarnContext(ctx, "map: head lookup failed transiently, retrying",
+			"volume", vb.VolumeName, "attempt", attempt, "backoff", backoff, "err", err)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return head, err
+		case <-timer.C:
+		}
+		backoff = min(2*backoff, mapHeadRetryMaxBackoff)
+	}
+}
+
 func (vb *VB) readLatestMapHead(ctx context.Context) ([2]uint64, []byte, error) {
 	lookup := vb.newestListedMapHead
 	attempts := 1
@@ -732,7 +765,7 @@ func (vb *VB) readLatestMapHead(ctx context.Context) ([2]uint64, []byte, error) 
 		return [2]uint64{}, nil, err
 	}
 	if required {
-		lookup = vb.authoritativeMapHead
+		lookup = vb.awaitAuthoritativeMapHead
 		attempts = 2 // A fresher head may have replaced the selected one before the exact read.
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, mapHeadAuthorityTimeout)

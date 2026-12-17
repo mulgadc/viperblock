@@ -3,6 +3,7 @@ package s3
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -549,7 +550,7 @@ func TestLatestMapHeadRequiresBoundedConfirmedResponse(t *testing.T) {
 			backend.config.Bucket = "predastore"
 			got, err := backend.LatestMapHeadCtx(t.Context(), prefix)
 			if tc.wantError {
-				require.Error(t, err)
+				require.ErrorIs(t, err, types.ErrBackendNonRetryable)
 				return
 			}
 			require.NoError(t, err)
@@ -571,9 +572,34 @@ func TestExternalBucketUsesNativeMapHeadListing(t *testing.T) {
 		}, nil
 	}))
 	_, err := backend.LatestMapHeadCtx(t.Context(), prefix)
-	require.Error(t, err)
+	require.ErrorIs(t, err, types.ErrBackendNonRetryable)
 	require.Zero(t, requests, "the Predastore extension stays off the external S3 wire")
 	_, err = backend.ListObjectsCtx(t.Context(), prefix)
 	require.NoError(t, err)
 	require.Equal(t, 1, requests)
+}
+
+// A leader election answers the lookup with 503, which the engine waits out; a
+// rejection the client can identify, such as 403, is marked non-retryable.
+func TestLatestMapHeadClassifiesStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status       int
+		nonRetryable bool
+	}{{http.StatusForbidden, true}, {http.StatusServiceUnavailable, false}} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			backend := newTestBackend(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: tc.status, Header: http.Header{},
+					Body: io.NopCloser(bytes.NewReader(nil)), Request: req,
+				}, nil
+			}))
+			backend.config.Bucket = "predastore"
+			backend.config.s3Client = s3.New(backend.config.s3Client.Options(), func(o *s3.Options) {
+				o.Retryer = aws.NopRetryer{}
+			})
+			_, err := backend.LatestMapHeadCtx(t.Context(), "vol/map/head.")
+			require.Error(t, err)
+			require.Equal(t, tc.nonRetryable, errors.Is(err, types.ErrBackendNonRetryable), "%v", err)
+		})
+	}
 }
