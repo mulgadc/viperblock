@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"sync/atomic"
 	"testing"
@@ -24,6 +23,7 @@ var errLeaderChange = errors.New("operation error S3: ListObjectsV2, exceeded ma
 // When cancel is set it is called on lookup number cancelAt.
 type leaderChangeAuthority struct {
 	omitMapEpochFromList
+
 	fail     *atomic.Int64
 	failErr  error
 	cancel   context.CancelFunc
@@ -124,7 +124,7 @@ func TestNewerWriterFenceKeepsOneMapHeadLookup(t *testing.T) {
 // change case, where three lookups fail with the observed 503 first.
 func BenchmarkReadLatestMapHead(b *testing.B) {
 	logger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	slog.SetDefault(slog.New(slog.DiscardHandler))
 	b.Cleanup(func() { slog.SetDefault(logger) })
 	for _, tc := range []struct {
 		name  string
