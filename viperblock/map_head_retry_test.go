@@ -3,6 +3,8 @@ package viperblock
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"sync/atomic"
 	"testing"
 
@@ -57,4 +59,27 @@ func TestVolumeOpenWaitsOutMapHeadLeaderChange(t *testing.T) {
 
 	require.NoError(t, successor.LoadStateAndLiveCheckpointCtx(t.Context()))
 	require.Equal(t, int64(4), queries.Load(), "three failed lookups, then the one that answered")
+}
+
+// BenchmarkReadLatestMapHead measures map-head discovery on volume open when
+// the authority answers the first lookup, the common case.
+func BenchmarkReadLatestMapHead(b *testing.B) {
+	logger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	b.Cleanup(func() { slog.SetDefault(logger) })
+	mv := newMapVolume(b, volumeSize, nil)
+	seed, _ := mv.create(b, 5)
+	seed.Detach()
+	vb, _ := mv.engine(b, 6)
+	vb.Backend = leaderChangeAuthority{
+		omitMapEpochFromList: omitMapEpochFromList{Backend: vb.Backend},
+		fail:                 &atomic.Int64{},
+	}
+	require.NoError(b, vb.LoadState())
+	ctx := context.Background()
+	for b.Loop() {
+		if _, _, err := vb.readLatestMapHead(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
