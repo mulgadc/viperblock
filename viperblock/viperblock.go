@@ -534,6 +534,10 @@ type VB struct {
 	// so exhausting the retry budget costs microseconds, not the full 1.5s.
 	stateReadRetryBackoff time.Duration
 
+	// mapHeadRetryBackoff is the first wait between map-head lookups on open
+	// (0 uses mapHeadRetryInitialBackoff). Only tests set it.
+	mapHeadRetryBackoff time.Duration
+
 	// GCEnabled turns on chunk garbage collection: deleting superseded chunk
 	// objects that no live block and no snapshot of this volume references
 	// (see refreshGCPins). Default false.

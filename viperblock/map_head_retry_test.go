@@ -3,11 +3,14 @@ package viperblock
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/mulgadc/viperblock/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,15 +21,18 @@ var errLeaderChange = errors.New("operation error S3: ListObjectsV2, exceeded ma
 
 // leaderChangeAuthority fails the first `fail` map-head lookups with failErr,
 // then answers from the listing, as an authority does once a leader is elected.
+// When cancel is set it is called on lookup number cancelAt.
 type leaderChangeAuthority struct {
 	omitMapEpochFromList
-	fail    *atomic.Int64
-	failErr error
+	fail     *atomic.Int64
+	failErr  error
+	cancel   context.CancelFunc
+	cancelAt int64
 }
 
 func (b leaderChangeAuthority) LatestMapHeadCtx(ctx context.Context, prefix string) (string, error) {
-	if b.queries != nil {
-		b.queries.Add(1)
+	if b.queries != nil && b.queries.Add(1) == b.cancelAt && b.cancel != nil {
+		b.cancel()
 	}
 	if b.fail.Add(-1) >= 0 {
 		return "", b.failErr
@@ -47,18 +53,70 @@ func newLeaderChangeVolume(t *testing.T) *mapVolume {
 	return mv
 }
 
-func TestVolumeOpenWaitsOutMapHeadLeaderChange(t *testing.T) {
-	mv := newLeaderChangeVolume(t)
+// electingSuccessor is the next launcher of the volume, behind an authority
+// that fails `fails` lookups with failErr. Waits between lookups are 1 µs.
+func electingSuccessor(t *testing.T, mv *mapVolume, fails int64, failErr error) (*VB, *leaderChangeAuthority, *atomic.Int64) {
+	t.Helper()
 	successor, _ := mv.engine(t, 7)
+	successor.mapHeadRetryBackoff = time.Microsecond
 	fail, queries := &atomic.Int64{}, &atomic.Int64{}
-	fail.Store(3)
-	successor.Backend = leaderChangeAuthority{
+	fail.Store(fails)
+	authority := &leaderChangeAuthority{
 		omitMapEpochFromList: omitMapEpochFromList{Backend: successor.Backend, queries: queries},
-		fail:                 fail, failErr: errLeaderChange,
+		fail:                 fail, failErr: failErr,
 	}
+	successor.Backend = authority
+	return successor, authority, queries
+}
+
+func TestVolumeOpenWaitsOutMapHeadLeaderChange(t *testing.T) {
+	successor, _, queries := electingSuccessor(t, newLeaderChangeVolume(t), 3, errLeaderChange)
 
 	require.NoError(t, successor.LoadStateAndLiveCheckpointCtx(t.Context()))
 	require.Equal(t, int64(4), queries.Load(), "three failed lookups, then the one that answered")
+}
+
+func TestVolumeOpenStopsOnDeterministicMapHeadError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"non-retryable", fmt.Errorf("%w: 403 Forbidden", types.ErrBackendNonRetryable)},
+		{"canceled", context.Canceled},
+		{"deadline", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			successor, _, queries := electingSuccessor(t, newLeaderChangeVolume(t), 100, tc.err)
+
+			err := successor.LoadStateAndLiveCheckpointCtx(t.Context())
+			require.ErrorIs(t, err, ErrMapHeadAuthority)
+			require.ErrorIs(t, err, tc.err)
+			require.Equal(t, int64(1), queries.Load())
+		})
+	}
+}
+
+func TestVolumeOpenStopsWhenMapHeadStaysUnavailable(t *testing.T) {
+	successor, authority, queries := electingSuccessor(t, newLeaderChangeVolume(t), 100, errLeaderChange)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	authority.cancel, authority.cancelAt = cancel, 5
+
+	err := successor.LoadStateAndLiveCheckpointCtx(ctx)
+	require.ErrorIs(t, err, ErrMapHeadAuthority)
+	require.ErrorContains(t, err, "503")
+	require.Equal(t, int64(5), queries.Load(), "the lookups stop when the open's context ends")
+}
+
+func TestNewerWriterFenceKeepsOneMapHeadLookup(t *testing.T) {
+	successor, authority, queries := electingSuccessor(t, newLeaderChangeVolume(t), 0, errLeaderChange)
+	require.NoError(t, successor.LoadStateAndLiveCheckpointCtx(t.Context()))
+	queries.Store(0)
+	authority.fail.Store(100)
+
+	_, err := successor.higherEpochHeadExists(t.Context())
+	require.ErrorIs(t, err, ErrMapHeadAuthority)
+	require.Equal(t, int64(1), queries.Load(), "cleanup requeues on a failed lookup; it does not wait")
 }
 
 // BenchmarkReadLatestMapHead measures map-head discovery on volume open: the
@@ -82,6 +140,7 @@ func BenchmarkReadLatestMapHead(b *testing.B) {
 				omitMapEpochFromList: omitMapEpochFromList{Backend: vb.Backend},
 				fail:                 fail, failErr: errLeaderChange,
 			}
+			vb.mapHeadRetryBackoff = time.Microsecond
 			require.NoError(b, vb.LoadState())
 			ctx := context.Background()
 			for b.Loop() {

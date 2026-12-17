@@ -823,12 +823,14 @@ func (backend *Backend) MapHeadAuthorityRequired() bool {
 	return backend.config.Bucket == "predastore"
 }
 
+// LatestMapHeadCtx marks each failure the client can identify as deterministic
+// with types.ErrBackendNonRetryable; a 5xx, 429 or transport error is transient.
 func (backend *Backend) LatestMapHeadCtx(ctx context.Context, prefix string) (string, error) {
 	if !backend.MapHeadAuthorityRequired() {
-		return "", fmt.Errorf("map-head authority is reserved for the predastore bucket")
+		return "", fmt.Errorf("%w: map-head authority is reserved for the predastore bucket", types.ErrBackendNonRetryable)
 	}
 	if backend.config.s3Client == nil {
-		return "", fmt.Errorf("S3 client not initialized")
+		return "", fmt.Errorf("%w: S3 client not initialized", types.ErrBackendNonRetryable)
 	}
 
 	confirmed := false
@@ -850,19 +852,22 @@ func (backend *Backend) LatestMapHeadCtx(ctx context.Context, prefix string) (st
 			},
 		)
 	})
+	if isNonRetryableBackendError(err) {
+		return "", fmt.Errorf("%w: %w", types.ErrBackendNonRetryable, err)
+	}
 	if err != nil {
 		return "", err
 	}
 	if !confirmed || aws.ToBool(out.IsTruncated) || aws.ToString(out.NextContinuationToken) != "" ||
 		len(out.Contents) > 1 || len(out.CommonPrefixes) > 0 {
-		return "", fmt.Errorf("S3 endpoint did not confirm a bounded map-head lookup")
+		return "", fmt.Errorf("%w: S3 endpoint did not confirm a bounded map-head lookup", types.ErrBackendNonRetryable)
 	}
 	if len(out.Contents) == 0 {
 		return "", nil
 	}
 	key := aws.ToString(out.Contents[0].Key)
 	if !strings.HasPrefix(key, prefix) {
-		return "", fmt.Errorf("S3 map-head response returned a key outside its prefix")
+		return "", fmt.Errorf("%w: S3 map-head response returned a key outside its prefix", types.ErrBackendNonRetryable)
 	}
 	return key, nil
 }
