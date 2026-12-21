@@ -678,18 +678,7 @@ func (vb *VB) readMapRuns(ctx context.Context, prefix string, kind byte, ref map
 		}
 		return nil, err
 	}
-	if safecast.IntToUint32(len(data)) != ref.Size || crc32.Checksum(data, crc32cTable) != ref.CRC {
-		return nil, fmt.Errorf("%w: %s digest", ErrMapObjectCorrupt, ref.key(prefix))
-	}
-	version, err := requiredMapObjectVersion(data)
-	if err != nil {
-		return nil, err
-	}
-	body, err := unframeMapObjectVersion(data, kind, version, vb.VolumeName, ref.Epoch, ref.ID)
-	if err != nil {
-		return nil, err
-	}
-	return decodeMapRunsVersion(body, version)
+	return decodeMapObject(vb.VolumeName, prefix, kind, ref, data)
 }
 
 // loadMapChainCtx loads the map the newest head names. A missing or corrupt
