@@ -65,9 +65,11 @@ func TestMapChunksMatchesTheOpenedMap(t *testing.T) {
 	mv.clock.advance(mapBaseMaxAge)
 	writeDrain(t, vb, 2, randomBlockData(1))
 	<-bases
-	before := loadedChunkKeys(t, vb)
+	base := loadedChunkKeys(t, vb)
 	writeDrain(t, vb, 0, randomBlockData(1))
-	writeDrain(t, vb, 3, randomBlockData(1))
+	first := slices.DeleteFunc(loadedChunkKeys(t, vb), func(k string) bool { return slices.Contains(base, k) })
+	require.Len(t, first, 1)
+	writeDrain(t, vb, 0, randomBlockData(1))
 	vb.Detach()
 
 	reader, _ := mv.engine(t, 0)
@@ -77,15 +79,43 @@ func TestMapChunksMatchesTheOpenedMap(t *testing.T) {
 	require.Len(t, objKeys, 3, "a base and the two deltas above it")
 	assert.Contains(t, objKeys[0], "/"+mapBasePrefix)
 	assert.Contains(t, objKeys[1], "/"+mapDeltaPrefix)
+	assert.Contains(t, objKeys[2], "/"+mapDeltaPrefix)
+	assert.Less(t, objKeys[1], objKeys[2], "the deltas are in commit order")
 	got, err := MapChunks(mv.name, key, head, objects)
 	require.NoError(t, err)
-	before0 := before[0]
 
 	re, _, err := mv.open(t, 6)
 	require.NoError(t, err)
 	assert.Equal(t, loadedChunkKeys(t, re), got)
-	assert.NotContains(t, got, before0, "a chunk that a later delta replaces is not named")
-	assert.Len(t, got, 4)
+	assert.NotContains(t, got, base[0], "a chunk that a delta replaces is not named")
+	assert.NotContains(t, got, first[0], "a chunk that a later delta replaces is not named")
+	assert.Len(t, got, 3)
+}
+
+func TestMapChunksNamesTheQualifiedChunkFiles(t *testing.T) {
+	mv := newMapVolume(t, volumeSize, nil)
+	seed, _ := mv.create(t, 5)
+	seed.Detach()
+	vb := claimQualified(t, mv, 6)
+	writeDrain(t, vb, 0, randomBlockData(1))
+	writeDrain(t, vb, 1, randomBlockData(1))
+	vb.Detach()
+
+	entries, err := os.ReadDir(filepath.Join(mv.root, mv.name, "chunks"))
+	require.NoError(t, err)
+	var files []string
+	for _, e := range entries {
+		files = append(files, mv.name+"/chunks/"+e.Name())
+	}
+	require.Len(t, files, 2, "one chunk file for each drain")
+	reader, _ := mv.engine(t, 0)
+	key, head, objects := readHeadSet(t, mv, reader)
+	got, err := MapChunks(mv.name, key, head, objects)
+	require.NoError(t, err)
+	assert.Equal(t, files, got)
+	for _, k := range got {
+		assert.Regexp(t, `/chunks/chunk\.\d{20}\.\d{20}\.bin$`, k, "a qualified key holds the chunk epoch")
+	}
 }
 
 func TestReadNewestMapHeadCrossesAFailedHeadPut(t *testing.T) {
@@ -105,13 +135,28 @@ func TestReadNewestMapHeadCrossesAFailedHeadPut(t *testing.T) {
 	_, prev, _ := parseMapObjectKey(heads[len(heads)-2], mapHeadPrefix)
 	require.Greater(t, last, prev+1, "the failed PUT used a head number")
 
-	reader, _ := mv.engine(t, 0)
-	reader.Backend = omitMapEpochFromList{Backend: reader.Backend}
-	files := backendFiles(t, mv)
-	key, _, err := reader.ReadNewestMapHead(t.Context())
+	want, err := os.ReadFile(filepath.Join(mv.root, mv.name, filepath.FromSlash(newest)))
 	require.NoError(t, err)
-	assert.Equal(t, mv.name+"/"+newest, key)
+	reader, _ := mv.engine(t, 0)
+	reader.Backend = hideKeyFromList{omitMapEpochFromList: omitMapEpochFromList{Backend: reader.Backend, epoch: ^uint64(0)}, key: mv.name + "/" + newest}
+	files := backendFiles(t, mv)
+	key, got, err := reader.ReadNewestMapHead(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, mv.name+"/"+newest, key, "only the authority lookup names the head after the gap")
+	assert.Equal(t, want, got)
 	assert.Equal(t, files, backendFiles(t, mv), "the read writes and deletes nothing")
+}
+
+// hideKeyFromList drops key from LIST, as a replica that ends before it does.
+// The authority lookup and reads by key still find it.
+type hideKeyFromList struct {
+	omitMapEpochFromList
+	key string
+}
+
+func (b hideKeyFromList) ListObjectsCtx(ctx context.Context, prefix string) ([]string, error) {
+	keys, err := b.omitMapEpochFromList.ListObjectsCtx(ctx, prefix)
+	return slices.DeleteFunc(keys, func(k string) bool { return k == b.key || strings.HasSuffix(b.key, "/"+k) }), err
 }
 
 func TestMapDecodersRejectDamagedObjects(t *testing.T) {
