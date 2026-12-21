@@ -151,6 +151,7 @@ func TestReadNewestMapHeadCrossesAFailedHeadPut(t *testing.T) {
 // The authority lookup and reads by key still find it.
 type hideKeyFromList struct {
 	omitMapEpochFromList
+
 	key string
 }
 
