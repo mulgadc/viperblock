@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/masterkey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -48,20 +49,25 @@ func liveBlockBytes(vb *VB) int64 {
 
 // runDBLoad writes the load for days and returns stored/live at the end of
 // each day. GC runs after each tick, as the background goroutine does.
-func runDBLoad(t *testing.T, load dbLoad, days int) []float64 {
+func runDBLoad(t *testing.T, load dbLoad, days int, key *masterkey.Key) []float64 {
 	t.Helper()
-	mv := newMapVolume(t, 1<<30, nil)
+	mv := newMapVolume(t, 1<<30, key)
 	vb, _ := mv.create(t, 5)
-	// Two ticks of writes for each pass, with no pacing wait.
-	vb.CompactMaxBytesPerSec = int64(2*load.tickBlocks*int(vb.blockStride())) / int64(DefaultGCInterval/time.Second)
+	// Each pass may move five sixths of one tick's writes: the default rate
+	// (1 MiB/s) over the busiest prod volume's write rate (1.2 MiB/s).
+	vb.CompactMaxBytesPerSec = int64(load.tickBlocks*int(vb.blockStride())*5/6) / int64(DefaultGCInterval/time.Second)
 	vb.compactWait = func(context.Context, time.Duration) error { return nil }
 	ctx := context.Background()
 	rng := rand.New(rand.NewSource(7))
 	bs := int(vb.BlockSize)
+	model := map[uint64][8]byte{} // block -> first bytes of its newest data
 	put := func(start uint64, n int) {
 		data := make([]byte, n*bs)
 		rng.Read(data)
 		require.NoError(t, vb.Write(start, data))
+		for i := range n {
+			model[start+uint64(i)] = [8]byte(data[i*bs : i*bs+8])
+		}
 	}
 	wBase := load.journal + load.veryHot
 	for b := uint64(0); b < wBase+load.warm+load.cold; b += 1024 {
@@ -99,6 +105,19 @@ func runDBLoad(t *testing.T, load dbLoad, days int) []float64 {
 		}
 		amp = append(amp, float64(storedChunkBytes(t, mv.root, mv.name))/float64(liveBlockBytes(vb)))
 	}
+	check := func(v *VB) {
+		for b, want := range model {
+			if b%16 == 0 {
+				require.Equal(t, want, [8]byte(readBlocks(t, v, b, 1)[:8]), "block %d", b)
+			}
+		}
+		assertClosure(t, v)
+	}
+	check(vb)
+	vb.Detach()
+	re, _, err := mv.open(t, 6)
+	require.NoError(t, err)
+	check(re)
 	return amp
 }
 
@@ -113,7 +132,7 @@ var shortDBLoad = dbLoad{
 // TestScatteredOverwritesKeepStoredNearLive: after each day of a
 // database-like load, stored chunk bytes stay at or below twice live bytes.
 func TestScatteredOverwritesKeepStoredNearLive(t *testing.T) {
-	for day, ratio := range runDBLoad(t, shortDBLoad, 3) {
+	for day, ratio := range runDBLoad(t, shortDBLoad, 3, nil) {
 		t.Logf("day %d: stored/live %.2f", day+1, ratio)
 		assert.LessOrEqual(t, ratio, 2.0, "day %d: stored/live", day+1)
 	}
