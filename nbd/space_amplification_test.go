@@ -13,8 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newGCVolume is a format-2 volume with the GC goroutine running on a short
-// interval and a short delete deferral, as the plugin starts it.
+// newGCVolume is a format-2 volume with GC on and a short delete deferral.
+// The test starts the GC goroutine.
 func newGCVolume(t *testing.T, root string, size uint64) *viperblock.VB {
 	t.Helper()
 	backendDir := filepath.Join(root, "backend")
@@ -23,8 +23,8 @@ func newGCVolume(t *testing.T, root string, size uint64) *viperblock.VB {
 		VolumeName: "vol-amplification", VolumeSize: size,
 		BaseDir: filepath.Join(root, "local"), LeaseEpoch: 1,
 		WALSyncInterval: -1, ChunkUploadInterval: -1,
-		GCEnabled: true, GCInterval: 5 * time.Millisecond,
-		MapDeleteDeferral: time.Millisecond,
+		GCEnabled: true, GCInterval: -1,
+		MapDeleteDeferral: time.Millisecond, CompactMaxBytesPerSec: 1 << 30,
 	}
 	vb, err := viperblock.New(&config, "file", file.FileConfig{
 		VolumeName: config.VolumeName, VolumeSize: config.VolumeSize, BaseDir: backendDir,
@@ -67,7 +67,6 @@ func TestNBDScatteredOverwritesLeaveFewPartlyLiveChunks(t *testing.T) {
 	require.NoError(t, conn.PWrite(want, 0, 0))
 	require.NoError(t, conn.Flush(0))
 	require.NoError(t, vb.DrainToBackend())
-	vb.StartChunkGC()
 
 	page := make([]byte, bs)
 	for range 8 {
@@ -80,6 +79,11 @@ func TestNBDScatteredOverwritesLeaveFewPartlyLiveChunks(t *testing.T) {
 		require.NoError(t, conn.Flush(0))
 		require.NoError(t, vb.DrainToBackend())
 	}
+	// Started after the writes, as the plugin starts it after New: a chunk
+	// written before the first pass is old enough to move, so the test
+	// needs no hour of wall time.
+	vb.GCInterval = 5 * time.Millisecond
+	vb.StartChunkGC()
 
 	var ratio float64
 	ok := assertEventually(func() bool {
@@ -120,4 +124,16 @@ func TestGCAllowedOnlyOnAVolumeOpenedForWrite(t *testing.T) {
 	} {
 		require.Equal(t, c.want, gcAllowed(c.volume, c.readonly), "%s readonly=%v", c.volume, c.readonly)
 	}
+}
+
+func TestCompactMaxBytesPerSecParsed(t *testing.T) {
+	saved := compact_max_bytes_per_sec
+	t.Cleanup(func() { compact_max_bytes_per_sec = saved })
+
+	p := &ViperBlockPlugin{}
+	require.NoError(t, p.Config("compact_max_bytes_per_sec", "4194304"))
+	require.Equal(t, int64(4<<20), compact_max_bytes_per_sec)
+	require.Error(t, p.Config("compact_max_bytes_per_sec", "0"))
+	require.Error(t, p.Config("compact_max_bytes_per_sec", "fast"))
+	require.Equal(t, int64(4<<20), compact_max_bytes_per_sec, "a refused value leaves the setting")
 }

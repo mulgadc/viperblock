@@ -16,6 +16,10 @@ import (
 // viperblock, so can't import it back).
 var ErrNoSpace = errors.New("viperblock: backend out of space")
 
+// ErrObjectExists is returned by a create-only write when an object already
+// has the key, so nothing was written.
+var ErrObjectExists = errors.New("viperblock: object already exists")
+
 // ErrShortRead is returned when a backend answers a ranged read with fewer
 // bytes than were requested without reporting an error of its own. S3-style
 // backends clamp a range that runs past the end of an object into a short

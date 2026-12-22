@@ -574,6 +574,7 @@ func (vb *VB) InitMapDeltaCtx(ctx context.Context, publish bool) error {
 		vb.BlocksToObject.replaced = true
 		vb.BlocksToObject.mu.Unlock()
 		vb.mapChain.claimed = true
+		vb.markClaimStart()
 		return nil
 	}
 	vb.BlocksToObject.mu.RLock()
@@ -591,6 +592,7 @@ func (vb *VB) InitMapDeltaCtx(ctx context.Context, publish bool) error {
 	vb.mapChain.baseBytes = uint64(base.Size)
 	vb.mapChain.lastBase = vb.mapNow()
 	vb.mapChain.claimed = true
+	vb.markClaimStart()
 	return nil
 }
 
@@ -880,6 +882,7 @@ func (vb *VB) loadMapChainCtx(ctx context.Context) error {
 		vb.mapChain.headN.Store(max(newest[1]+1, vb.ResumeHeadN))
 		vb.mapChain.objN.Store(max(resumeObjN, vb.ResumeObjN))
 		vb.mapChain.claimed = true
+		vb.markClaimStart()
 	}
 	return nil
 }
@@ -955,6 +958,7 @@ func (vb *VB) ClaimMapCtx(ctx context.Context) error {
 		}
 	}
 	advanceAtomicTo(&vb.ObjectNum, vb.ObjectNum.Load()+mapClaimObjectGap)
+	vb.markClaimStart()
 	if err := vb.putMapHead(ctx, vb.mapChain.head); err != nil {
 		vb.mapChain.qualified.Store(wasQualified)
 		return fmt.Errorf("map: claim head: %w", err)
@@ -1061,6 +1065,7 @@ func (vb *VB) commitMapDeltaLocked(ctx context.Context) (err error) {
 		return fmt.Errorf("map: write head: %w", err)
 	}
 	committed = true
+	vb.noteCommittedRuns(batch)
 	vb.mapChain.head = next
 	vb.mapChain.deltaBytes += uint64(ref.Size)
 	if snap != nil && !vb.mapChain.closing.Load() && vb.mapChain.baseBusy.CompareAndSwap(false, true) {
@@ -1092,6 +1097,7 @@ func (vb *VB) commitMapBaseLocked(ctx context.Context, runs []BlockLookup) error
 		return fmt.Errorf("map: write head: %w", err)
 	}
 	committed = true
+	vb.noteCommittedRuns(runs)
 	prev := vb.mapChain.head
 	vb.mapChain.head = next
 	vb.mapChain.pending = nil

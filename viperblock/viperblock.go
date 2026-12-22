@@ -327,6 +327,9 @@ type VB struct {
 
 	// MapDeleteDeferral overrides DefaultMapDeleteDeferral; tests shorten it.
 	MapDeleteDeferral time.Duration
+	// CompactMaxBytesPerSec paces chunk compaction; zero means
+	// DefaultCompactMaxBytesPerSec.
+	CompactMaxBytesPerSec int64
 	// ResumeEpoch lets an open continue a head this process wrote under the
 	// same epoch on an earlier connection, instead of refusing it, starting
 	// its counters no lower than ResumeHeadN and ResumeObjN.
@@ -495,6 +498,20 @@ type VB struct {
 	// not read by another's chunk uploader.
 	afterTakeConsolidatedWALs func()
 	beforeChunkMap            func()
+	// beforeCompactInstall, when set, runs after a compaction chunk is
+	// written and before its blocks are installed.
+	beforeCompactInstall func()
+	// compactWait replaces the pacing wait in tests.
+	compactWait func(context.Context, time.Duration) error
+	// Compaction state, touched only by the GC goroutine.
+	compactCursor uint64
+	compactAges   []compactAge
+	// ownChunkCommitted is set once a committed head names a chunk this
+	// engine minted after its claim. Compaction waits for it, so a later
+	// claimant's keys start above every key this engine can still write.
+	ownChunkCommitted atomic.Bool
+	// claimFirstObject is the first chunk key after this engine's claim.
+	claimFirstObject atomic.Uint64
 	beforeShardRetire         func()
 
 	// statePersistedSeqNum is the SeqNum carried by the last VBState that
@@ -1590,6 +1607,7 @@ func newVB(config *VB, btype string, backendConfig any) (vb *VB, err error) {
 		QualifiedChunks:     config.QualifiedChunks,
 		LaunchChunkIDs:      config.LaunchChunkIDs,
 		MapDeleteDeferral:   config.MapDeleteDeferral,
+		CompactMaxBytesPerSec: config.CompactMaxBytesPerSec,
 		ResumeEpoch:         config.ResumeEpoch,
 		ResumeHeadN:         config.ResumeHeadN,
 		ResumeObjN:          config.ResumeObjN,
@@ -5199,9 +5217,13 @@ func (vb *VB) reconcileChunksOnce(ctx context.Context) {
 // here, at or above the numbered-checkpoint floor, with zero refcount. Call
 // only after a successful SaveLiveCheckpointCtx — a crash between checkpoint
 // save and sweep leaves garbage on disk (safe), never a dangling reference.
-func (vb *VB) sweepChunks(ctx context.Context) {
+//
+// It reports whether a delete could proceed: GC is on, no snapshot holds it
+// off, and no newer holder or retained qualified chunk stopped it.
+// Compaction runs only then.
+func (vb *VB) sweepChunks(ctx context.Context) (deletable bool) {
 	if !vb.GCEnabled {
-		return
+		return false
 	}
 	pins, ok := vb.gcSnapshotPins(ctx)
 	if ok && pins.own > 0 && !vb.GCSnapshotReclaim && vb.gcLatchedOff.CompareAndSwap(false, true) {
@@ -5211,7 +5233,7 @@ func (vb *VB) sweepChunks(ctx context.Context) {
 		// Info rather than Debug: a latched volume logs nothing else, so it
 		// would otherwise look exactly like a volume GC never visited.
 		vb.logger().Info("chunk GC: sweep skipped, snapshot-safety check declined", "volume", vb.VolumeName)
-		return
+		return false
 	}
 
 	vb.reconcileChunksOnce(ctx)
@@ -5269,7 +5291,7 @@ func (vb *VB) sweepChunks(ctx context.Context) {
 	if vb.IsMapDelta() && len(candidates) > 0 {
 		if newer, err := vb.higherEpochHeadExists(ctx); err != nil || newer {
 			vb.logger().Warn("chunk GC: sweep skipped, could not confirm no newer lease holder", "volume", vb.VolumeName, "newer", newer, "err", err)
-			return
+			return false
 		}
 	}
 
@@ -5278,7 +5300,7 @@ func (vb *VB) sweepChunks(ctx context.Context) {
 		if required || err != nil {
 			// Live head authority cannot prove the absence of a snapshot.
 			vb.logger().Warn("chunk GC: qualified Predastore chunks retained", "volume", vb.VolumeName)
-			return
+			return false
 		}
 	}
 
@@ -5291,7 +5313,7 @@ func (vb *VB) sweepChunks(ctx context.Context) {
 	if vb.gcSnapshotMarkerMoved(ctx, pins.marker) {
 		vb.logger().Info("chunk GC: sweep abandoned, another process snapshotted this volume",
 			"volume", vb.VolumeName, "candidates", len(candidates))
-		return
+		return false
 	}
 
 	swept := vb.deleteChunkObjects(ctx, candidates)
@@ -5305,6 +5327,7 @@ func (vb *VB) sweepChunks(ctx context.Context) {
 	vb.logger().Info("chunk GC: sweep complete",
 		"volume", vb.VolumeName, "swept", swept, "candidates", len(candidates), "deferred", deferred, "pinned", len(pins.chunks), "floor", floor, "watermark", watermark,
 		"chunks", chunks, "liveBlocks", liveBlocks, "sparse", sparse)
+	return len(pins.chunks) == 0
 }
 
 // deleteChunkObjects issues DeleteObject calls across a bounded worker pool
@@ -5378,7 +5401,11 @@ func (vb *VB) runGCSweep(ctx context.Context) {
 		vb.logger().Warn("chunk GC: drain before sweep failed, sweep skipped", "err", err)
 		return
 	}
-	vb.sweepChunks(ctx)
+	if !vb.sweepChunks(ctx) {
+		return
+	}
+	start := time.Now()
+	vb.logCompactPass(vb.compactPass(ctx), time.Since(start))
 }
 
 // LoadBlockState loads the previous blockstate from disk.

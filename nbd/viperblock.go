@@ -174,6 +174,10 @@ var gc_enabled = true
 // snapshot of the volume turns GC off; on, GC keeps only snapshot chunks.
 var gc_snapshot_reclaim = false
 
+// compact_max_bytes_per_sec mirrors viperblock.VB.CompactMaxBytesPerSec:
+// the rate at which GC moves live blocks out of sparse chunks.
+var compact_max_bytes_per_sec int64 = viperblock.DefaultCompactMaxBytesPerSec
+
 // gcSnapshotReclaimAtStart is the setting before any Config call runs.
 var gcSnapshotReclaimAtStart = gc_snapshot_reclaim
 
@@ -303,6 +307,16 @@ func (p *ViperBlockPlugin) Config(key string, value string) error {
 		var err error
 		gc_snapshot_reclaim, err = strconv.ParseBool(value)
 		return err
+	} else if key == "compact_max_bytes_per_sec" {
+		n, err := strconv.ParseInt(value, 0, 64)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return nbdkit.PluginError{Errmsg: "compact_max_bytes_per_sec must be positive"}
+		}
+		compact_max_bytes_per_sec = n
+		return nil
 	} else if key == "encryption_key_file" {
 		encryption_key_file = value
 		return nil
@@ -484,6 +498,7 @@ func (p *ViperBlockPlugin) open(readonly bool,
 		// copies GCEnabled once at construction time.
 		GCEnabled:         gc_enabled && gcAllowed(volume, readonly),
 		GCSnapshotReclaim: gc_snapshot_reclaim,
+		CompactMaxBytesPerSec: compact_max_bytes_per_sec,
 	}
 
 	// Credentials on cfg are deliberately not logged.

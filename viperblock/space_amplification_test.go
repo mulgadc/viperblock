@@ -52,6 +52,9 @@ func runDBLoad(t *testing.T, load dbLoad, days int) []float64 {
 	t.Helper()
 	mv := newMapVolume(t, 1<<30, nil)
 	vb, _ := mv.create(t, 5)
+	// Two ticks of writes for each pass, with no pacing wait.
+	vb.CompactMaxBytesPerSec = int64(2*load.tickBlocks*int(vb.blockStride())) / int64(DefaultGCInterval/time.Second)
+	vb.compactWait = func(context.Context, time.Duration) error { return nil }
 	ctx := context.Background()
 	rng := rand.New(rand.NewSource(7))
 	bs := int(vb.BlockSize)
