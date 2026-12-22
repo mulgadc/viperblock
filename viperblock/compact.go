@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/mulgadc/bluebottle/pkg/safecast"
 	"github.com/mulgadc/viperblock/types"
 )
 
@@ -111,7 +112,7 @@ func (vb *VB) compactPass(ctx context.Context) (sum compactSummary) {
 	}
 	// A new chunk under half full would soon be sparse itself, so a short
 	// last batch waits for a later pass.
-	perChunk := int(vb.chunkBlocks())
+	perChunk := safecast.Uint64ToInt(vb.chunkBlocks())
 	if full := len(moved) / perChunk * perChunk; len(moved)-full < perChunk/2 {
 		moved = moved[:full]
 	}
@@ -218,7 +219,7 @@ func (vb *VB) compactRead(ctx context.Context, extents []BlockLookup, sum *compa
 // and installs each block only if the map still names its source.
 func (vb *VB) compactWrite(ctx context.Context, creator chunkCreator, moved []movedBlock, sum *compactSummary) error {
 	stride := vb.blockStride()
-	perChunk := int(vb.chunkBlocks())
+	perChunk := safecast.Uint64ToInt(vb.chunkBlocks())
 	headers := vb.ChunkHeader()
 	rate := vb.CompactMaxBytesPerSec
 	if rate <= 0 {
@@ -245,7 +246,7 @@ func (vb *VB) compactWrite(ctx context.Context, creator chunkCreator, moved []mo
 		if vb.beforeCompactInstall != nil {
 			vb.beforeCompactInstall()
 		}
-		vb.compactInstall(ref, uint32(len(headers)), batch, sum)
+		vb.compactInstall(ref, safecast.IntToUint32(len(headers)), batch, sum)
 	}
 	return nil
 }
@@ -262,7 +263,7 @@ func (vb *VB) compactInstall(ref types.ChunkRef, headerLen uint32, batch []moved
 		if !ok || cur.chunkRef() != m.src {
 			return false
 		}
-		i := int(m.block - cur.StartBlock)
+		i := safecast.Uint64ToInt(m.block - cur.StartBlock)
 		return cur.offsetAt(i, stride) == m.srcOff && cur.seqNumAt(i) == m.seq
 	}
 	var gcRefcount map[types.ChunkRef]uint64
@@ -289,10 +290,13 @@ func (vb *VB) compactInstall(ref types.ChunkRef, headerLen uint32, batch []moved
 			seqs[k-i], blocks[k-i] = batch[k].seq, batch[k].block
 		}
 		nb := BlockLookup{
-			StartBlock: batch[i].block, NumBlocks: uint16(j - i), //nolint:gosec // G115: j-i < 65535 by the loop guard
-			ObjectID: ref.ID, ChunkEpoch: ref.Epoch,
-			ObjectOffset: headerLen + uint32(i)*stride, //nolint:gosec // G115: i < blocks per chunk
-			SeqNum:       seqs[0], SeqNums: seqs,
+			StartBlock:   batch[i].block,
+			NumBlocks:    safecast.IntToUint16(j - i),
+			ObjectID:     ref.ID,
+			ChunkEpoch:   ref.Epoch,
+			ObjectOffset: headerLen + safecast.IntToUint32(i)*stride,
+			SeqNum:       seqs[0],
+			SeqNums:      seqs,
 		}
 		vb.BlocksToObject.insertCoalescedLocked(nb, stride, gcRefcount)
 		if vb.BlocksToObject.trackChanges {

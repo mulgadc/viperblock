@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"math/rand"
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -24,7 +24,7 @@ type compactRig struct {
 	t     *testing.T
 	mv    *mapVolume
 	vb    *VB
-	rng   *rand.Rand
+	rng   *testRand
 	model map[uint64][]byte
 }
 
@@ -40,7 +40,7 @@ func newCompactRig(t *testing.T, key *masterkey.Key) *compactRig {
 	t.Helper()
 	mv := newMapVolume(t, 64<<20, key)
 	vb, _ := mv.create(t, 5)
-	r := &compactRig{t: t, mv: mv, vb: vb, rng: rand.New(rand.NewSource(5)), model: map[uint64][]byte{}}
+	r := &compactRig{t: t, mv: mv, vb: vb, rng: newTestRand(5), model: map[uint64][]byte{}}
 	r.tune(vb)
 	r.write(0, rigBlocks)
 	r.drain()
@@ -71,7 +71,7 @@ func (r *compactRig) drain() {
 func (r *compactRig) scatter(rounds int) {
 	for range rounds {
 		for range 1024 {
-			r.write(uint64(r.rng.Intn(rigBlocks)), 1)
+			r.write(uint64(r.rng.IntN(rigBlocks)), 1)
 		}
 		r.drain()
 	}
@@ -85,7 +85,7 @@ func (r *compactRig) pass() {
 
 func (r *compactRig) check(vb *VB) {
 	r.t.Helper()
-	for b := uint64(0); b < rigBlocks; b++ {
+	for b := range uint64(rigBlocks) {
 		want, ok := r.model[b]
 		if !ok {
 			continue
@@ -133,7 +133,7 @@ func TestS7_CompactionNeverLosesAnAcknowledgedWrite(t *testing.T) {
 					r.drain()
 					epoch++
 					r.reopen(epoch)
-					r.write(uint64(r.rng.Intn(rigBlocks)), 1)
+					r.write(uint64(r.rng.IntN(rigBlocks)), 1)
 					r.drain()
 					r.check(r.vb)
 				}
@@ -239,10 +239,7 @@ func TestCompactionStopsWhenANewerHolderClaims(t *testing.T) {
 func TestCompactionStopsForASnapshot(t *testing.T) {
 	r := newCompactRig(t, nil)
 	r.scatter(6)
-	frozen := make(map[uint64][]byte, len(r.model))
-	for b, d := range r.model {
-		frozen[b] = d
-	}
+	frozen := maps.Clone(r.model)
 	_, err := r.vb.CreateSnapshot("snap-vol-map")
 	require.NoError(t, err)
 	r.scatter(2)
@@ -413,6 +410,7 @@ func corruptChunk(t *testing.T, path string) {
 // createFails refuses every create-only chunk write with err.
 type createFails struct {
 	types.Backend
+
 	err error
 }
 

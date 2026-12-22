@@ -511,8 +511,8 @@ type VB struct {
 	// claimant's keys start above every key this engine can still write.
 	ownChunkCommitted atomic.Bool
 	// claimFirstObject is the first chunk key after this engine's claim.
-	claimFirstObject atomic.Uint64
-	beforeShardRetire         func()
+	claimFirstObject  atomic.Uint64
+	beforeShardRetire func()
 
 	// statePersistedSeqNum is the SeqNum carried by the last VBState that
 	// reached both the local file and the backend. It lets the drain skip its
@@ -1591,30 +1591,30 @@ func newVB(config *VB, btype string, backendConfig any) (vb *VB, err error) {
 	}
 
 	vb = &VB{
-		VolumeName:          config.VolumeName,
-		VolumeSize:          config.VolumeSize,
-		BlockSize:           config.BlockSize,
-		ObjBlockSize:        config.ObjBlockSize,
-		FlushInterval:       config.FlushInterval,
-		FlushSize:           config.FlushSize,
-		MaxPendingBytes:     config.MaxPendingBytes,
-		UploadWorkers:       config.UploadWorkers,
-		WALSyncInterval:     config.WALSyncInterval,
-		ChunkUploadInterval: config.ChunkUploadInterval,
-		GCEnabled:           config.GCEnabled,
-		GCSnapshotReclaim:   config.GCSnapshotReclaim,
-		LeaseEpoch:          config.LeaseEpoch,
-		QualifiedChunks:     config.QualifiedChunks,
-		LaunchChunkIDs:      config.LaunchChunkIDs,
-		MapDeleteDeferral:   config.MapDeleteDeferral,
+		VolumeName:            config.VolumeName,
+		VolumeSize:            config.VolumeSize,
+		BlockSize:             config.BlockSize,
+		ObjBlockSize:          config.ObjBlockSize,
+		FlushInterval:         config.FlushInterval,
+		FlushSize:             config.FlushSize,
+		MaxPendingBytes:       config.MaxPendingBytes,
+		UploadWorkers:         config.UploadWorkers,
+		WALSyncInterval:       config.WALSyncInterval,
+		ChunkUploadInterval:   config.ChunkUploadInterval,
+		GCEnabled:             config.GCEnabled,
+		GCSnapshotReclaim:     config.GCSnapshotReclaim,
+		LeaseEpoch:            config.LeaseEpoch,
+		QualifiedChunks:       config.QualifiedChunks,
+		LaunchChunkIDs:        config.LaunchChunkIDs,
+		MapDeleteDeferral:     config.MapDeleteDeferral,
 		CompactMaxBytesPerSec: config.CompactMaxBytesPerSec,
-		ResumeEpoch:         config.ResumeEpoch,
-		ResumeHeadN:         config.ResumeHeadN,
-		ResumeObjN:          config.ResumeObjN,
-		GCInterval:          config.GCInterval,
-		Writes:              Blocks{},
-		WAL:                 WAL{BaseDir: walBaseDir, WALMagic: walMagic},
-		BlockToObjectWAL:    WAL{BaseDir: walBaseDir, WALMagic: blockToObjectWALMagic},
+		ResumeEpoch:           config.ResumeEpoch,
+		ResumeHeadN:           config.ResumeHeadN,
+		ResumeObjN:            config.ResumeObjN,
+		GCInterval:            config.GCInterval,
+		Writes:                Blocks{},
+		WAL:                   WAL{BaseDir: walBaseDir, WALMagic: walMagic},
+		BlockToObjectWAL:      WAL{BaseDir: walBaseDir, WALMagic: blockToObjectWALMagic},
 
 		Cache: Cache{
 			lru: lruCache,

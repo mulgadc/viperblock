@@ -3,8 +3,9 @@ package viperblock
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"testing"
 	"time"
 
@@ -43,7 +44,6 @@ func TestGCSlotSpreadsVolumes(t *testing.T) {
 		assert.Greater(t, n, volumes/gcSlots/2, "slot %d has too few volumes", slot)
 		assert.Less(t, n, volumes/gcSlots*2, "slot %d has too many volumes", slot)
 	}
-	assert.Equal(t, gcSlot("vol-422c01799d082bc8a"), gcSlot("vol-422c01799d082bc8a"), "the slot is stable")
 }
 
 func TestCtxMutexLockCtxEndsWithTheContext(t *testing.T) {
@@ -60,6 +60,7 @@ func TestCtxMutexLockCtxEndsWithTheContext(t *testing.T) {
 // holdChunkPuts blocks every chunk PUT until the request's context ends.
 type holdChunkPuts struct {
 	types.Backend
+
 	entered chan struct{}
 }
 
@@ -149,15 +150,15 @@ func requireLiveCountsMatchMap(t *testing.T, vb *VB) {
 func TestLiveBlockCountsMatchTheMap(t *testing.T) {
 	mv := newMapVolume(t, 64<<20, nil)
 	vb, _ := mv.create(t, 5)
-	rng := rand.New(rand.NewSource(3))
+	rng := newTestRand(3)
 	bs := int(vb.BlockSize)
 	write := func(rounds int) {
 		for range rounds {
-			n := 1 + rng.Intn(40)
+			n := 1 + rng.IntN(40)
 			data := make([]byte, n*bs)
 			rng.Read(data)
-			require.NoError(t, vb.Write(uint64(rng.Intn(4000)), data))
-			if rng.Intn(8) == 0 {
+			require.NoError(t, vb.Write(uint64(rng.IntN(4000)), data))
+			if rng.IntN(8) == 0 {
 				require.NoError(t, vb.DrainToBackendCtx(context.Background()))
 			}
 		}
@@ -173,3 +174,20 @@ func TestLiveBlockCountsMatchTheMap(t *testing.T) {
 	require.NoError(t, err)
 	requireLiveCountsMatchMap(t, re)
 }
+
+// testRand is a seeded source of ints and bytes for a repeatable load.
+type testRand struct {
+	*rand.Rand
+
+	bytes *rand.ChaCha8
+}
+
+func newTestRand(seed uint64) *testRand {
+	var s [32]byte
+	binary.LittleEndian.PutUint64(s[:], seed)
+	c := rand.NewChaCha8(s)
+	return &testRand{Rand: rand.New(c), bytes: c}
+}
+
+// Read fills p with random bytes.
+func (r *testRand) Read(p []byte) { _, _ = r.bytes.Read(p) }

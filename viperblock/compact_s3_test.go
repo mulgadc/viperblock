@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math/rand"
 	"path/filepath"
 	"testing"
 	"time"
@@ -42,7 +41,7 @@ func TestCompactionOnPredastore(t *testing.T) {
 	openMapWALs(t, vb)
 
 	ctx := context.Background()
-	rng := rand.New(rand.NewSource(9))
+	rng := newTestRand(9)
 	bs := int(vb.BlockSize)
 	model := map[uint64][]byte{}
 	put := func(start uint64, n int) {
@@ -66,7 +65,7 @@ func TestCompactionOnPredastore(t *testing.T) {
 
 	for range 8 {
 		for range 1024 {
-			put(uint64(rng.Intn(rigBlocks)), 1)
+			put(uint64(rng.IntN(rigBlocks)), 1)
 		}
 		require.NoError(t, vb.DrainToBackendCtx(ctx))
 	}

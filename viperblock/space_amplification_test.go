@@ -2,7 +2,6 @@ package viperblock
 
 import (
 	"context"
-	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -58,7 +57,7 @@ func runDBLoad(t *testing.T, load dbLoad, days int, key *masterkey.Key) []float6
 	vb.CompactMaxBytesPerSec = int64(load.tickBlocks*int(vb.blockStride())*5/6) / int64(DefaultGCInterval/time.Second)
 	vb.compactWait = func(context.Context, time.Duration) error { return nil }
 	ctx := context.Background()
-	rng := rand.New(rand.NewSource(7))
+	rng := newTestRand(7)
 	bs := int(vb.BlockSize)
 	model := map[uint64][8]byte{} // block -> first bytes of its newest data
 	put := func(start uint64, n int) {
@@ -89,14 +88,14 @@ func runDBLoad(t *testing.T, load dbLoad, days int, key *masterkey.Key) []float6
 				left -= n
 			}
 			for nv := int(float64(load.tickBlocks) * load.veryHotShare); nv > 0; {
-				n := min(nv, 1+rng.Intn(7))
-				put(load.journal+uint64(rng.Int63n(int64(load.veryHot)-8)), n)
+				n := min(nv, 1+rng.IntN(7))
+				put(load.journal+uint64(rng.Int64N(int64(load.veryHot)-8)), n)
 				nv -= n
 				left -= n
 			}
 			for left > 0 {
-				n := min(left, 1+rng.Intn(7))
-				put(wBase+uint64(rng.Int63n(int64(load.warm)-8)), n)
+				n := min(left, 1+rng.IntN(7))
+				put(wBase+uint64(rng.Int64N(int64(load.warm)-8)), n)
 				left -= n
 			}
 			require.NoError(t, vb.DrainToBackendCtx(ctx))
