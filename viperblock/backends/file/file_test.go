@@ -265,6 +265,19 @@ func TestListObjectsAndListObjectsCtx(t *testing.T) {
 	assert.Len(t, keys, 2)
 }
 
+// TestListObjectsCtxStopsWhenCancelled: a stopped caller gets ctx's error,
+// not a full walk of the directory.
+func TestListObjectsCtxStopsWhenCancelled(t *testing.T) {
+	backend := newTestBackend(t)
+	headers, data := []byte{}, []byte("chunk")
+	require.NoError(t, backend.Write(types.FileTypeChunk, 0, &headers, &data))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	keys, err := backend.ListObjectsCtx(ctx, backend.config.VolumeName+"/chunks/")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, keys)
+}
+
 func TestListObjectsMissingPrefixIsEmptyNotError(t *testing.T) {
 	backend := newTestBackend(t)
 

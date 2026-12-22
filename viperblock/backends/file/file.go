@@ -600,9 +600,17 @@ func (backend *Backend) ListPrefixesCtx(_ context.Context, prefix string) (names
 // under prefix, walked recursively. Missing directories are not an error,
 // matching ListPrefixes.
 func (backend *Backend) ListObjects(prefix string) (keys []string, err error) {
+	return backend.ListObjectsCtx(context.Background(), prefix)
+}
+
+// ListObjectsCtx walks prefix and stops with ctx's error when ctx ends.
+func (backend *Backend) ListObjectsCtx(ctx context.Context, prefix string) (keys []string, err error) {
 	root := filepath.Join(backend.config.BaseDir, prefix)
 
 	walkErr := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			if os.IsNotExist(walkErr) {
 				return nil
@@ -630,10 +638,6 @@ func (backend *Backend) ListObjects(prefix string) (keys []string, err error) {
 	}
 
 	return keys, nil
-}
-
-func (backend *Backend) ListObjectsCtx(_ context.Context, prefix string) (keys []string, err error) {
-	return backend.ListObjects(prefix)
 }
 
 func (backend *Backend) GetHost() string {
