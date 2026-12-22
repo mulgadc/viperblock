@@ -1421,7 +1421,11 @@ func (vb *VB) mapChunkCandidatesLocked(ctx context.Context, candidates []types.C
 			out = append(out, id)
 		}
 	}
+	pruned := 0
 	for id := range vb.mapChain.chunkSeen {
+		if pruned++; pruned%4096 == 0 && ctx.Err() != nil {
+			return nil
+		}
 		if !live[id] {
 			delete(vb.mapChain.chunkSeen, id)
 		}

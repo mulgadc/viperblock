@@ -608,3 +608,22 @@ func TestCandidateFilterStopsWhenCancelled(t *testing.T) {
 	r.vb.BlocksToObject.mu.Unlock()
 	assert.Equal(t, []types.ChunkRef{ref}, got)
 }
+
+// TestCandidateCleanupStopsWhenCancelled: a stopped GC ends the first-seen
+// cleanup part way, and the next sweep finishes it.
+func TestCandidateCleanupStopsWhenCancelled(t *testing.T) {
+	r := newCompactRig(t, nil)
+	seen := r.vb.mapNow()
+	r.vb.mapChain.chunkSeen = map[types.ChunkRef]time.Time{}
+	for i := range uint64(3 * 4096) {
+		r.vb.mapChain.chunkSeen[types.ChunkRef{ID: 1<<30 + i}] = seen
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r.vb.BlocksToObject.mu.Lock()
+	defer r.vb.BlocksToObject.mu.Unlock()
+	assert.Empty(t, r.vb.mapChunkCandidatesLocked(ctx, nil))
+	assert.NotEmpty(t, r.vb.mapChain.chunkSeen, "a stopped cleanup walked the whole map")
+	r.vb.mapChunkCandidatesLocked(context.Background(), nil)
+	assert.Empty(t, r.vb.mapChain.chunkSeen)
+}
