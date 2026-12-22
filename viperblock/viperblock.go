@@ -55,6 +55,10 @@ const DefaultChunkUploadInterval time.Duration = 30 * time.Second
 // bucket-wide scan (see refreshGCPins), and reclaiming is not urgent.
 const DefaultGCInterval time.Duration = 5 * time.Minute
 
+// DefaultGCDeletesPerSweep caps the deletes of one sweep, so a backlog is
+// spread over sweeps. A busy prod volume deletes about 35 a sweep.
+const DefaultGCDeletesPerSweep = 500
+
 // DefaultCacheBlocks is the plaintext block cache size, in blocks, that a
 // caller gets if it asks for a cache without sizing one. 32768 x 4 KiB =
 // 128 MiB per volume, so a host packed with volumes should size it down.
@@ -562,6 +566,9 @@ type VB struct {
 	// flight at its next request, so a stop never waits for reclaim work.
 	gcCancel context.CancelFunc
 	gcDone   chan struct{}
+	// gcDeleteLimit caps the deletes of one sweep; zero means
+	// DefaultGCDeletesPerSweep. The rest wait for later sweeps.
+	gcDeleteLimit int
 
 	// gcRefcount counts, per chunk ObjectID, how many live BlockLookup
 	// entries reference it (protected by BlocksToObject.mu). Zero marks a GC
@@ -5249,6 +5256,12 @@ func (vb *VB) sweepChunks(ctx context.Context) {
 		candidates = vb.mapChunkCandidatesLocked(candidates)
 	}
 	vb.BlocksToObject.mu.Unlock()
+	limit := vb.gcDeleteLimit
+	if limit <= 0 {
+		limit = DefaultGCDeletesPerSweep
+	}
+	deferred := max(len(candidates)-limit, 0)
+	candidates = candidates[:len(candidates)-deferred]
 
 	if vb.IsMapDelta() && len(candidates) > 0 {
 		if newer, err := vb.higherEpochHeadExists(ctx); err != nil || newer {
@@ -5287,7 +5300,7 @@ func (vb *VB) sweepChunks(ctx context.Context) {
 	// component whose job is deleting data. At DefaultGCInterval this costs
 	// twelve lines an hour per volume.
 	vb.logger().Info("chunk GC: sweep complete",
-		"volume", vb.VolumeName, "swept", swept, "candidates", len(candidates), "pinned", len(pins.chunks), "floor", floor, "watermark", watermark)
+		"volume", vb.VolumeName, "swept", swept, "candidates", len(candidates), "deferred", deferred, "pinned", len(pins.chunks), "floor", floor, "watermark", watermark)
 }
 
 // deleteChunkObjects issues DeleteObject calls across a bounded worker pool

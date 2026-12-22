@@ -101,3 +101,20 @@ func TestStopChunkGCReturnsWhileAPassIsInABackendRequest(t *testing.T) {
 		t.Fatal("StopChunkGC waited for a backend request that never answers")
 	}
 }
+
+// TestSweepDeletesAtMostTheLimitAndLaterSweepsTakeTheRest: a backlog of
+// unreferenced chunks is deleted over several sweeps, the limit at a time.
+func TestSweepDeletesAtMostTheLimitAndLaterSweepsTakeTheRest(t *testing.T) {
+	vb := newGCTestVB(t, t.TempDir(), "vol-limit", true)
+	for range 6 {
+		writeAndChunk(t, vb, 0, randomBlockData(4))
+	}
+	require.Equal(t, 6, countChunkObjects(t, vb.Backend, vb.VolumeName))
+	vb.gcDeleteLimit = 2
+	ctx := context.Background()
+	for _, want := range []int{4, 2, 1, 1} {
+		vb.runGCSweep(ctx)
+		assert.Equal(t, want, countChunkObjects(t, vb.Backend, vb.VolumeName))
+	}
+	assertClosure(t, vb)
+}
