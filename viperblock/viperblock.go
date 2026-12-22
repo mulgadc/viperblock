@@ -308,7 +308,7 @@ type VB struct {
 	// createChunkFile, where an older segment landing last can clobber a
 	// newer chunk's live pointer and let GC delete a still-referenced chunk.
 	// createChunkFile's SeqNum guard is a secondary defense, not a substitute.
-	drainMu sync.Mutex
+	drainMu ctxMutex
 
 	// checkpointMu serialises SaveLiveCheckpointCtx. Every writer PUTs the
 	// same key, so two of them can land out of order and leave the durable
@@ -558,9 +558,9 @@ type VB struct {
 	// GC sweeper control. The sweep runs on its own goroutine, NOT the chunk
 	// uploader's, so a drain that blocks inside DrainToBackendCtx (a slow or
 	// out-of-space backend retrying uploads) cannot starve the GC ticker —
-	// which is exactly when reclaim is needed most.
-	gcTicker *time.Ticker
-	gcStop   chan struct{}
+	// which is exactly when reclaim is needed most. gcCancel ends the pass in
+	// flight at its next request, so a stop never waits for reclaim work.
+	gcCancel context.CancelFunc
 	gcDone   chan struct{}
 
 	// gcRefcount counts, per chunk ObjectID, how many live BlockLookup
@@ -1927,26 +1927,28 @@ func (vb *VB) StartChunkGC() {
 	defer vb.bgMu.Unlock()
 
 	// Already running — see StartWALSyncer for why a second goroutine is unsafe.
-	if vb.gcStop != nil {
+	if vb.gcCancel != nil {
 		return
 	}
 
-	vb.gcStop = make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	vb.gcCancel = cancel
 	vb.gcDone = make(chan struct{})
-	vb.gcTicker = time.NewTicker(vb.GCInterval)
 
 	// Locals, not VB fields, for the same reason as the WAL syncer.
-	stop, done, ticker := vb.gcStop, vb.gcDone, vb.gcTicker
+	done, interval, slot := vb.gcDone, vb.GCInterval, gcSlot(vb.VolumeName)
 
 	go func() {
 		defer close(done)
-		defer ticker.Stop()
-
 		for {
+			// The next start is taken after the pass ends, so a slow pass
+			// never queues a second one behind it.
+			timer := time.NewTimer(time.Until(nextGCStart(time.Now(), interval, slot, gcSlots)))
 			select {
-			case <-ticker.C:
-				vb.runGCSweep(context.Background())
-			case <-stop:
+			case <-timer.C:
+				vb.runGCSweep(ctx)
+			case <-ctx.Done():
+				timer.Stop()
 				return
 			}
 		}
@@ -1955,24 +1957,23 @@ func (vb *VB) StartChunkGC() {
 	vb.logger().Debug("chunk GC sweeper started", "interval", vb.GCInterval)
 }
 
-// StopChunkGC gracefully stops the background GC sweep goroutine, waiting for
-// any in-flight sweep to finish.
+// StopChunkGC stops the background GC goroutine. It cancels the pass in
+// flight, so it waits for at most one backend request.
 func (vb *VB) StopChunkGC() {
 	vb.bgMu.Lock()
 	defer vb.bgMu.Unlock()
 
 	// Not running, or a concurrent caller already stopped it and nil'd the
 	// fields while this one waited for the mutex — see StopWALSyncer.
-	if vb.gcStop == nil {
+	if vb.gcCancel == nil {
 		return
 	}
 
-	close(vb.gcStop)
+	vb.gcCancel()
 	<-vb.gcDone
 
-	vb.gcStop = nil
+	vb.gcCancel = nil
 	vb.gcDone = nil
-	vb.gcTicker = nil
 
 	vb.logger().Debug("chunk GC sweeper stopped")
 }
@@ -1994,7 +1995,6 @@ func (vb *VB) StopChunkUploader() {
 	vb.chunkUploadStop = nil
 	vb.chunkUploadDone = nil
 	vb.chunkUploadTicker = nil
-	vb.gcTicker = nil
 
 	vb.logger().Debug("chunk uploader stopped")
 }
@@ -3245,7 +3245,11 @@ func (vb *VB) DrainToBackend() error {
 func (vb *VB) DrainToBackendCtx(ctx context.Context) (err error) {
 	// Serialize every drain trigger — see drainMu's doc comment for why
 	// overlapping drains are unsafe.
-	vb.drainMu.Lock()
+	// The wait for another drain ends with ctx, so a stopped GC pass or a
+	// detach with a deadline never queues behind a slow drain.
+	if err := vb.drainMu.LockCtx(ctx); err != nil {
+		return err
+	}
 	defer vb.drainMu.Unlock()
 
 	// Every drain path funnels through here, so this is the single choke
@@ -7561,17 +7565,13 @@ func (vb *VB) CloseCtx(ctx context.Context) error {
 		// preferred over the numbered checkpoint saved below) reflects the
 		// chunks just uploaded during this Close. Non-fatal: SaveBlockState
 		// below still persists the same map to the numbered checkpoint.
+		// No sweep here: a detach never waits for reclaim work, and the
+		// next open's GC deletes what this one left.
 		if cpErr := vb.persistMapCtx(ctx); cpErr != nil {
 			vb.logger().Warn("Close: SaveLiveCheckpoint failed", "err", cpErr)
 			if vb.IsMapDelta() {
 				mapErr = cpErr
 			}
-		} else {
-			// One last sweep, now that the live checkpoint durably excludes
-			// every zero-refcount chunk. Run before SaveBlockState so
-			// ensureGCFloor still sees the checkpoint from before this
-			// Close, not the one SaveBlockState is about to write.
-			vb.sweepChunks(ctx)
 		}
 	}
 

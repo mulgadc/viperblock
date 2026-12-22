@@ -110,7 +110,6 @@ func TestBackgroundLifecycle_StopIsIdempotent(t *testing.T) {
 	assert.Nil(t, vb.chunkUploadStop)
 	assert.Nil(t, vb.chunkUploadDone)
 	assert.Nil(t, vb.chunkUploadTicker)
-	assert.Nil(t, vb.gcTicker)
 	assert.Nil(t, vb.walSyncStop)
 	assert.Nil(t, vb.walSyncDone)
 	assert.Nil(t, vb.walSyncTicker)

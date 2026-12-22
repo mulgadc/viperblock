@@ -840,6 +840,9 @@ func (c *ViperBlockConnection) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
 	defer cancel()
 
+	// Stop GC first: its pass is cancelled at its next request, so the
+	// drain below never waits behind reclaim work.
+	c.vb.StopChunkGC()
 	// Stop background map reservations before draining.
 	c.vb.StopMapBackground()
 	// DrainToBackend before Close so the live checkpoint is current. Close
@@ -900,6 +903,7 @@ func (p *ViperBlockPlugin) Unload() {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
 	defer cancel()
 
+	activeVB.StopChunkGC()
 	// Stop background map reservations before draining.
 	activeVB.StopMapBackground()
 	if err := activeVB.DrainToBackendCtx(ctx); err != nil {
