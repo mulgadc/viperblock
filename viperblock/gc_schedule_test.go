@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/rand"
 	"testing"
 	"time"
 
@@ -117,4 +118,58 @@ func TestSweepDeletesAtMostTheLimitAndLaterSweepsTakeTheRest(t *testing.T) {
 		assert.Equal(t, want, countChunkObjects(t, vb.Backend, vb.VolumeName))
 	}
 	assertClosure(t, vb)
+}
+
+// liveBlocksByScan tallies the live blocks of each chunk from the map.
+func liveBlocksByScan(vb *VB) map[types.ChunkRef]uint64 {
+	out := map[types.ChunkRef]uint64{}
+	vb.BlocksToObject.lookup.scan(func(e BlockLookup) bool {
+		out[e.chunkRef()] += uint64(e.NumBlocks)
+		return true
+	})
+	return out
+}
+
+func requireLiveCountsMatchMap(t *testing.T, vb *VB) {
+	t.Helper()
+	vb.BlocksToObject.mu.RLock()
+	defer vb.BlocksToObject.mu.RUnlock()
+	want := liveBlocksByScan(vb)
+	for ref, n := range vb.gcRefcount {
+		require.Equal(t, want[ref], n, "chunk %v", ref)
+	}
+	for ref, n := range want {
+		require.Equal(t, n, vb.gcRefcount[ref], "chunk %v missing from the live counts", ref)
+	}
+}
+
+// TestLiveBlockCountsMatchTheMap: after overlapping random writes, a reopen
+// and a WAL recovery, each chunk's count equals the live blocks the map
+// names in it.
+func TestLiveBlockCountsMatchTheMap(t *testing.T) {
+	mv := newMapVolume(t, 64<<20, nil)
+	vb, _ := mv.create(t, 5)
+	rng := rand.New(rand.NewSource(3))
+	bs := int(vb.BlockSize)
+	write := func(rounds int) {
+		for range rounds {
+			n := 1 + rng.Intn(40)
+			data := make([]byte, n*bs)
+			rng.Read(data)
+			require.NoError(t, vb.Write(uint64(rng.Intn(4000)), data))
+			if rng.Intn(8) == 0 {
+				require.NoError(t, vb.DrainToBackendCtx(context.Background()))
+			}
+		}
+	}
+	write(400)
+	require.NoError(t, vb.DrainToBackendCtx(context.Background()))
+	requireLiveCountsMatchMap(t, vb)
+	write(100) // left in the WAL for the next open to recover
+	require.NoError(t, vb.Flush())
+	vb.Detach()
+
+	re, _, err := mv.open(t, 6)
+	require.NoError(t, err)
+	requireLiveCountsMatchMap(t, re)
 }

@@ -895,7 +895,7 @@ func (vb *VB) finishMapLoadLocked() {
 	haveObject := false
 	vb.BlocksToObject.lookup.scan(func(entry BlockLookup) bool {
 		if vb.GCEnabled {
-			vb.gcRefcount[entry.chunkRef()]++
+			vb.gcRefcount[entry.chunkRef()] += uint64(entry.NumBlocks)
 		}
 		if !haveObject || entry.ObjectID > maxObjectID {
 			maxObjectID, haveObject = entry.ObjectID, true

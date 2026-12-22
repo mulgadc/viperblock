@@ -58,3 +58,12 @@ func (m *ctxMutex) LockCtx(ctx context.Context) error {
 }
 
 func (m *ctxMutex) Unlock() { <-m.sem() }
+
+// compactLiveDivisor sets the live share below which a chunk is sparse:
+// under a quarter of its blocks live.
+const compactLiveDivisor = 4
+
+// chunkBlocks is the number of blocks a full chunk holds.
+func (vb *VB) chunkBlocks() uint64 {
+	return uint64(vb.ObjBlockSize / vb.blockStride())
+}

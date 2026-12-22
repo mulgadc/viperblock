@@ -570,9 +570,9 @@ type VB struct {
 	// DefaultGCDeletesPerSweep. The rest wait for later sweeps.
 	gcDeleteLimit int
 
-	// gcRefcount counts, per chunk ObjectID, how many live BlockLookup
-	// entries reference it (protected by BlocksToObject.mu). Zero marks a GC
-	// candidate; entries persist until actually deleted so sweepChunks can
+	// gcRefcount counts, per chunk, the live blocks the map names in it
+	// (protected by BlocksToObject.mu). Zero marks a GC candidate, and the
+	// count over the chunk's capacity is its live share; entries persist until actually deleted so sweepChunks can
 	// find them. Only maintained when GCEnabled — rebuilt from the live map
 	// alone at load, so reconcileChunksOnce must close the "swept" gap once.
 	gcRefcount map[types.ChunkRef]uint64
@@ -932,9 +932,9 @@ func classifyRun(overlaps []BlockLookup, run []Block, dst []bool) []bool {
 // overlapping existing entries into their surviving head/tail; stride
 // recomputes the tail's ObjectOffset. Caller must hold BlocksToObject.mu.
 //
-// gcRefcount, if non-nil, is updated per removed/added entry rather than a
-// single delta, since a fracture can split one entry into zero, one, or two
-// survivors of the same ObjectID — the net change isn't always ±1.
+// gcRefcount, if non-nil, counts live blocks per chunk and is updated per
+// removed and added entry, since a fracture can leave zero, one or two
+// survivors of the same chunk.
 func (b *BlocksToObject) insertCoalescedLocked(newEntry BlockLookup, stride uint32, gcRefcount map[types.ChunkRef]uint64) {
 	newStart := newEntry.StartBlock
 	newEnd := newEntry.end()
@@ -949,9 +949,8 @@ func (b *BlocksToObject) insertCoalescedLocked(newEntry BlockLookup, stride uint
 
 		b.lookup.remove(exStart)
 		if gcRefcount != nil {
-			if n := gcRefcount[existing.chunkRef()]; n > 0 {
-				gcRefcount[existing.chunkRef()] = n - 1
-			}
+			ref := existing.chunkRef()
+			gcRefcount[ref] -= min(gcRefcount[ref], uint64(existing.NumBlocks))
 		}
 
 		// Surviving head: [exStart, newStart)
@@ -968,7 +967,7 @@ func (b *BlocksToObject) insertCoalescedLocked(newEntry BlockLookup, stride uint
 			}
 			b.lookup.set(head)
 			if gcRefcount != nil {
-				gcRefcount[head.chunkRef()]++
+				gcRefcount[head.chunkRef()] += uint64(head.NumBlocks)
 			}
 		}
 
@@ -988,14 +987,14 @@ func (b *BlocksToObject) insertCoalescedLocked(newEntry BlockLookup, stride uint
 			}
 			b.lookup.set(tail)
 			if gcRefcount != nil {
-				gcRefcount[tail.chunkRef()]++
+				gcRefcount[tail.chunkRef()] += uint64(tail.NumBlocks)
 			}
 		}
 	}
 
 	b.lookup.set(newEntry)
 	if gcRefcount != nil {
-		gcRefcount[newEntry.chunkRef()]++
+		gcRefcount[newEntry.chunkRef()] += uint64(newEntry.NumBlocks)
 	}
 }
 
@@ -4997,13 +4996,10 @@ func (vb *VB) parseBlockCheckpoint(checkpoint []byte) error {
 		vb.BlocksToObject.lookup.set(entry)
 	}
 
-	// gcRefcount counts entries in the coalesced BlockLookup, not physical
-	// blocks, so it must be tallied post-coalesce -- tallying the flat,
-	// one-record-per-block decode above would overcount every multi-block
-	// run by its block count instead of by 1.
+	// gcRefcount counts live blocks per chunk, tallied from the coalesced map.
 	if vb.GCEnabled {
 		vb.BlocksToObject.lookup.scan(func(entry BlockLookup) bool {
-			vb.gcRefcount[entry.chunkRef()]++
+			vb.gcRefcount[entry.chunkRef()] += uint64(entry.NumBlocks)
 			return true
 		})
 	}
@@ -5237,8 +5233,15 @@ func (vb *VB) sweepChunks(ctx context.Context) {
 
 	vb.BlocksToObject.mu.Lock()
 	var candidates []types.ChunkRef
+	var liveBlocks uint64
+	sparse, sparseBelow := 0, vb.chunkBlocks()/compactLiveDivisor
+	chunks := len(vb.gcRefcount)
 	for ref, refs := range vb.gcRefcount {
+		liveBlocks += refs
 		if refs != 0 {
+			if refs < sparseBelow {
+				sparse++
+			}
 			continue
 		}
 		if _, pinned := pins.chunks[ref]; pinned {
@@ -5300,7 +5303,8 @@ func (vb *VB) sweepChunks(ctx context.Context) {
 	// component whose job is deleting data. At DefaultGCInterval this costs
 	// twelve lines an hour per volume.
 	vb.logger().Info("chunk GC: sweep complete",
-		"volume", vb.VolumeName, "swept", swept, "candidates", len(candidates), "deferred", deferred, "pinned", len(pins.chunks), "floor", floor, "watermark", watermark)
+		"volume", vb.VolumeName, "swept", swept, "candidates", len(candidates), "deferred", deferred, "pinned", len(pins.chunks), "floor", floor, "watermark", watermark,
+		"chunks", chunks, "liveBlocks", liveBlocks, "sparse", sparse)
 }
 
 // deleteChunkObjects issues DeleteObject calls across a bounded worker pool
