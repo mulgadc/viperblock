@@ -478,3 +478,58 @@ func emptiedChunks(vb *VB) []types.ChunkRef {
 	}
 	return out
 }
+
+// shortReads answers every read of one chunk as a short read.
+type shortReads struct {
+	types.Backend
+
+	chunk uint64
+}
+
+func (b *shortReads) ReadCtx(ctx context.Context, ft types.FileType, id uint64, off, n uint32) ([]byte, error) {
+	if ft == types.FileTypeChunk && id == b.chunk {
+		return nil, types.ErrShortRead
+	}
+	return b.Backend.ReadCtx(ctx, ft, id, off, n)
+}
+
+func (b *shortReads) CreateChunkCtx(ctx context.Context, id uint64, h, d *[]byte) error {
+	c, ok := b.Backend.(chunkCreator)
+	if !ok {
+		return errors.New("no create-only writes")
+	}
+	return c.CreateChunkCtx(ctx, id, h, d)
+}
+
+// TestCompactionSkipsAShortSourceRead: a truncated source is skipped and
+// the pass goes on to the healthy ones.
+func TestCompactionSkipsAShortSourceRead(t *testing.T) {
+	r := newCompactRig(t, nil)
+	r.scatter(6)
+	r.mv.clock.advance(2 * time.Hour)
+	require.True(t, r.vb.sweepChunks(context.Background()))
+	short := sparseChunks(r.vb)[0]
+	r.vb.Backend = &shortReads{Backend: r.vb.Backend, chunk: short.ID}
+	sum := r.vb.compactPass(context.Background())
+	require.NoError(t, sum.err)
+	assert.Positive(t, sum.unverified)
+	assert.Positive(t, sum.blocks, "the pass stopped at the short source")
+}
+
+// TestSweepDeletesNothingOnceStopped: a sweep whose GC was stopped
+// abandons its scan and issues no delete.
+func TestSweepDeletesNothingOnceStopped(t *testing.T) {
+	r := newCompactRig(t, nil)
+	r.scatter(6)
+	r.pass()
+	r.drain()
+	r.mv.clock.advance(2 * time.Hour)
+	r.vb.sweepChunks(context.Background()) // first sight starts the deferral
+	r.mv.clock.advance(2 * time.Hour)
+	before := len(emptiedChunks(r.vb))
+	require.Positive(t, before)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.False(t, r.vb.sweepChunks(ctx))
+	assert.Len(t, emptiedChunks(r.vb), before, "a stopped sweep deleted chunks")
+}

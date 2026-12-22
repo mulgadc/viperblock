@@ -23,7 +23,7 @@ func TestCompactionOnPredastore(t *testing.T) {
 		t.Skip("predastore test server not started")
 	}
 	name := fmt.Sprintf("vol-compact-%x", time.Now().UnixNano())
-	now := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	clock := &mapTestClock{now: time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)}
 	vb, err := New(&VB{
 		VolumeName: name, VolumeSize: 64 << 20, BaseDir: filepath.Join(t.TempDir(), "vb"),
 		WALSyncInterval: -1, ChunkUploadInterval: -1, GCInterval: -1, GCEnabled: true,
@@ -35,7 +35,7 @@ func TestCompactionOnPredastore(t *testing.T) {
 	})
 	require.NoError(t, err)
 	t.Cleanup(vb.Detach)
-	vb.mapClock = func() time.Time { return now }
+	vb.mapClock = clock.get
 	vb.compactWait = func(context.Context, time.Duration) error { return nil }
 	require.NoError(t, vb.Backend.Init())
 	require.NoError(t, vb.InitMapDeltaCtx(t.Context(), true))
@@ -75,7 +75,7 @@ func TestCompactionOnPredastore(t *testing.T) {
 	sparse := sparseChunks(vb)
 	moved := 0
 	for range 4 {
-		now = now.Add(2 * time.Hour)
+		clock.advance(2 * time.Hour)
 		first := vb.ObjectNum.Load()
 		vb.runGCSweep(ctx)
 		moved += int(vb.ObjectNum.Load() - first)

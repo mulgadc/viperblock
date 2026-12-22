@@ -203,6 +203,9 @@ func (vb *VB) compactMove(ctx context.Context, creator chunkCreator, extents []B
 			bad[ref] = true
 			continue
 		}
+		if errors.Is(err, types.ErrShortRead) {
+			err, raw = nil, nil
+		}
 		if err != nil {
 			return fmt.Errorf("compact: read chunk %d: %w", e.ObjectID, err)
 		}

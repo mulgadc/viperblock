@@ -5260,7 +5260,14 @@ func (vb *VB) sweepChunks(ctx context.Context) (deletable bool) {
 	var liveBlocks uint64
 	sparse, sparseBelow := 0, vb.chunkBlocks()/compactLiveDivisor
 	chunks := len(vb.gcRefcount)
+	scanned := 0
 	for ref, refs := range vb.gcRefcount {
+		// A stopped GC abandons the scan, so a detach waits for at most a
+		// slice of it and no delete is issued.
+		if scanned++; scanned%4096 == 0 && ctx.Err() != nil {
+			vb.BlocksToObject.mu.Unlock()
+			return false
+		}
 		liveBlocks += refs
 		if refs != 0 {
 			if refs < sparseBelow {
@@ -5283,6 +5290,9 @@ func (vb *VB) sweepChunks(ctx context.Context) (deletable bool) {
 		candidates = vb.mapChunkCandidatesLocked(candidates)
 	}
 	vb.BlocksToObject.mu.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
 	limit := vb.gcDeleteLimit
 	if limit <= 0 {
 		limit = DefaultGCDeletesPerSweep
