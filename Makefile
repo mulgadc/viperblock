@@ -59,7 +59,7 @@ test-cover:
 test-nbd:
 	@echo -e "\n....Running NBD plugin tests for $(GO_PROJECT_NAME)...."
 	$(_Q)cd nbd/libguestfs.org/nbdkit && LOG_IGNORE=1 go test -count=1 -timeout 120s . $(_RACEQ)
-	$(_Q)cd nbd && LOG_IGNORE=1 go test -count=1 -timeout 120s ./viperblock.go ./viperblock_test.go $(_RACEQ)
+	$(_Q)cd nbd && LOG_IGNORE=1 go test -count=1 -timeout 120s ./viperblock.go ./viperblock_test.go ./space_amplification_test.go $(_RACEQ)
 
 # Integration tier: tests that stand up a second VB engine over one volume, or
 # drive real network-failure behaviour against a dead host. They are gated
