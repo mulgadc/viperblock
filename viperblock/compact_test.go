@@ -186,11 +186,25 @@ func TestCompactionCrashAtEachStepLosesNothing(t *testing.T) {
 		{"after the PUT", func(r *compactRig) {}},
 		{"after the install", func(r *compactRig) {}},
 		{"after the head commit", func(r *compactRig) { r.drain() }},
-		{"after the delete", func(r *compactRig) { r.drain(); r.pass(); r.pass() }},
+		{"after the delete", func(r *compactRig) {
+			sources := emptiedChunks(r.vb)
+			require.NotEmpty(r.t, sources, "the pass emptied no chunk")
+			r.drain()
+			r.pass()
+			r.pass()
+			gone := 0
+			for _, ref := range sources {
+				if _, err := os.Stat(chunkPath(r.mv, ref)); errors.Is(err, os.ErrNotExist) {
+					gone++
+				}
+			}
+			require.Positive(r.t, gone, "no relocated source chunk was deleted")
+		}},
 	}
 	for _, s := range steps {
 		t.Run(s.name, func(t *testing.T) {
 			r := newCompactRig(t, nil)
+			r.t = t
 			r.scatter(6)
 			if s.name == "after the PUT" {
 				r.vb.beforeCompactInstall = func() { panic(errCrash) }
@@ -227,9 +241,15 @@ func TestCompactionStopsWhenANewerHolderClaims(t *testing.T) {
 		require.NoError(t, err)
 		second = vb
 	}
-	r.pass()
+	head := r.vb.mapChain.head.clone()
+	r.mv.clock.advance(2 * time.Hour)
+	require.True(t, r.vb.sweepChunks(context.Background()))
+	sum := r.vb.compactPass(context.Background())
 	require.NotNil(t, second)
-	require.Error(t, r.vb.DrainToBackendCtx(context.Background()), "a fenced engine must not commit its install")
+	require.ErrorIs(t, sum.err, ErrMapFenced)
+	assert.Zero(t, sum.blocks, "a move was installed after the takeover")
+	_ = r.vb.DrainToBackendCtx(context.Background())
+	assert.Equal(t, head, r.vb.mapChain.head, "the old holder's head advanced after the takeover")
 	r.check(second)
 }
 
@@ -268,6 +288,9 @@ func TestCompactionSkipsAMissingOrCorruptSource(t *testing.T) {
 	gone, bad := victims[0], victims[1]
 	require.NoError(t, os.Remove(chunkPath(r.mv, gone)))
 	corruptChunk(t, chunkPath(r.mv, bad))
+	r.vb.BlocksToObject.mu.RLock()
+	badBefore := liveBlocksByScan(r.vb)[bad]
+	r.vb.BlocksToObject.mu.RUnlock()
 
 	sum := r.vb.compactPass(context.Background())
 	require.NoError(t, sum.err)
@@ -277,7 +300,7 @@ func TestCompactionSkipsAMissingOrCorruptSource(t *testing.T) {
 	stillNamed := liveBlocksByScan(r.vb)
 	r.vb.BlocksToObject.mu.RUnlock()
 	assert.Positive(t, stillNamed[gone], "blocks of a missing source were moved")
-	assert.Positive(t, stillNamed[bad], "blocks that did not verify were moved")
+	assert.Equal(t, badBefore, stillNamed[bad], "blocks of a source that did not verify were moved")
 }
 
 // TestCompactionEndsOnNoSpace: a full backend ends the pass and the data
@@ -416,4 +439,42 @@ type createFails struct {
 
 func (b *createFails) CreateChunkCtx(context.Context, uint64, *[]byte, *[]byte) error {
 	return b.err
+}
+
+// TestCompactionProgressesAtALowRate: a rate whose pass budget is under
+// half a chunk still moves a chunk each pass.
+func TestCompactionProgressesAtALowRate(t *testing.T) {
+	r := newCompactRig(t, nil)
+	r.scatter(6)
+	r.vb.CompactMaxBytesPerSec = 1024
+	before := referencedChunks(r.vb)
+	r.pass()
+	r.pass()
+	assert.Less(t, referencedChunks(r.vb), before)
+	r.check(r.vb)
+}
+
+// TestCompactionSelectStopsWhenCancelled: a stopped GC ends selection
+// between map windows instead of scanning the whole volume.
+func TestCompactionSelectStopsWhenCancelled(t *testing.T) {
+	r := newCompactRig(t, nil)
+	r.scatter(6)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, err := r.vb.compactSelect(ctx, r.vb.ObjectNum.Load(), 1<<40)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, got)
+}
+
+// emptiedChunks are chunks GC still tracks that the map no longer names.
+func emptiedChunks(vb *VB) []types.ChunkRef {
+	vb.BlocksToObject.mu.RLock()
+	defer vb.BlocksToObject.mu.RUnlock()
+	var out []types.ChunkRef
+	for ref, n := range vb.gcRefcount {
+		if n == 0 {
+			out = append(out, ref)
+		}
+	}
+	return out
 }

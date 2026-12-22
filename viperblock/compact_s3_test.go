@@ -3,7 +3,9 @@ package viperblock
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -70,6 +72,7 @@ func TestCompactionOnPredastore(t *testing.T) {
 		require.NoError(t, vb.DrainToBackendCtx(ctx))
 	}
 	before := referencedChunks(vb)
+	sparse := sparseChunks(vb)
 	moved := 0
 	for range 4 {
 		now = now.Add(2 * time.Hour)
@@ -79,6 +82,13 @@ func TestCompactionOnPredastore(t *testing.T) {
 	}
 	require.Positive(t, moved, "no pass compacted anything")
 	require.Less(t, referencedChunks(vb), before)
+	deleted := 0
+	for _, ref := range sparse {
+		if _, err := vb.Backend.ReadCtx(ctx, types.FileTypeChunk, ref.ID, 0, 1); errors.Is(err, os.ErrNotExist) {
+			deleted++
+		}
+	}
+	require.Positive(t, deleted, "no relocated source chunk was deleted from predastore")
 	for b, want := range model {
 		require.Equal(t, want, readBlocks(t, vb, b, 1), "block %d", b)
 	}

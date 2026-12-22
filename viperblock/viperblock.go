@@ -506,6 +506,8 @@ type VB struct {
 	// Compaction state, touched only by the GC goroutine.
 	compactCursor uint64
 	compactAges   []compactAge
+	// compactMoved counts the blocks compaction has installed.
+	compactMoved atomic.Uint64
 	// ownChunkCommitted is set once a committed head names a chunk this
 	// engine minted after its claim. Compaction waits for it, so a later
 	// claimant's keys start above every key this engine can still write.

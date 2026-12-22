@@ -55,7 +55,15 @@ func runDBLoad(t *testing.T, load dbLoad, days int, key *masterkey.Key) []float6
 	// Each pass may move five sixths of one tick's writes: the default rate
 	// (1 MiB/s) over the busiest prod volume's write rate (1.2 MiB/s).
 	vb.CompactMaxBytesPerSec = int64(load.tickBlocks*int(vb.blockStride())*5/6) / int64(DefaultGCInterval/time.Second)
-	vb.compactWait = func(context.Context, time.Duration) error { return nil }
+	var waited time.Duration
+	vb.compactWait = func(_ context.Context, d time.Duration) error {
+		waited += d
+		return nil
+	}
+	// The reads of one pass are paced to the pass budget, plus at most one
+	// chunk that a pass may always move.
+	chunkTime := time.Duration(int64(vb.chunkBlocks()) * int64(vb.blockStride()) * int64(time.Second) / vb.CompactMaxBytesPerSec)
+	paced := false
 	ctx := context.Background()
 	rng := newTestRand(7)
 	bs := int(vb.BlockSize)
@@ -100,10 +108,14 @@ func runDBLoad(t *testing.T, load dbLoad, days int, key *masterkey.Key) []float6
 			}
 			require.NoError(t, vb.DrainToBackendCtx(ctx))
 			mv.clock.advance(tick)
+			waited = 0
 			vb.runGCSweep(ctx)
+			require.LessOrEqual(t, waited, DefaultGCInterval+chunkTime, "a pass read more than its budget")
+			paced = paced || waited > 0
 		}
 		amp = append(amp, float64(storedChunkBytes(t, mv.root, mv.name))/float64(liveBlockBytes(vb)))
 	}
+	require.True(t, paced, "no pass waited for the rate")
 	check := func(v *VB) {
 		for b, want := range model {
 			if b%16 == 0 {

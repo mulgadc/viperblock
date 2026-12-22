@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/mulgadc/bluebottle/pkg/safecast"
@@ -101,44 +102,46 @@ func (vb *VB) compactPass(ctx context.Context) (sum compactSummary) {
 	if watermark == 0 {
 		return sum
 	}
-	extents := vb.compactSelect(watermark, vb.compactPassBudget())
-	if len(extents) == 0 {
-		return sum
-	}
-	moved, err := vb.compactRead(ctx, extents, &sum)
-	if err != nil {
+	perChunk := safecast.Uint64ToInt(vb.chunkBlocks())
+	// At least one chunk a pass, so a low rate still makes progress: the
+	// pacing wait keeps the average at the rate.
+	budget := max(vb.compactPassBudget(), int64(perChunk)*int64(vb.blockStride()))
+	extents, err := vb.compactSelect(ctx, watermark, budget)
+	if err != nil || len(extents) == 0 {
 		sum.err = err
 		return sum
 	}
-	// A new chunk under half full would soon be sparse itself, so a short
-	// last batch waits for a later pass.
-	perChunk := safecast.Uint64ToInt(vb.chunkBlocks())
-	if full := len(moved) / perChunk * perChunk; len(moved)-full < perChunk/2 {
-		moved = moved[:full]
+	// A last chunk under a quarter full would be sparse at once, so those
+	// blocks wait for a later pass.
+	total := 0
+	for _, e := range extents {
+		total += int(e.NumBlocks)
 	}
-	sources := map[types.ChunkRef]struct{}{}
-	for _, m := range moved {
-		sources[m.src] = struct{}{}
+	if rest := total % perChunk; rest < perChunk/compactLiveDivisor {
+		total -= rest
 	}
-	sum.sources = len(sources)
-	sum.err = vb.compactWrite(ctx, creator, moved, &sum)
+	sum.err = vb.compactMove(ctx, creator, extents, total, &sum)
 	return sum
 }
 
 // compactSelect walks the map from the cursor and returns the extents of
 // sparse, old chunks up to budget bytes, in block order. It stops after one
-// full turn of the address space.
-func (vb *VB) compactSelect(watermark uint64, budget int64) []BlockLookup {
+// full turn of the address space, or between windows when ctx ends.
+func (vb *VB) compactSelect(ctx context.Context, watermark uint64, budget int64) ([]BlockLookup, error) {
 	stride := int64(vb.blockStride())
 	sparseBelow := vb.chunkBlocks() / compactLiveDivisor
 	end := vb.VolumeSize / uint64(vb.BlockSize)
 	if end == 0 {
-		return nil
+		return nil, nil
 	}
 	var out, window []BlockLookup
 	var taken int64
 	cursor := vb.compactCursor % end
 	for scanned := uint64(0); scanned < end && taken < budget; {
+		if err := ctx.Err(); err != nil {
+			vb.compactCursor = cursor
+			return nil, err
+		}
 		// The map lock is held for one window at a time, so a guest flush
 		// waits for at most one range query.
 		hi := min(cursor+compactWindowBlocks, end)
@@ -163,91 +166,122 @@ func (vb *VB) compactSelect(watermark uint64, budget int64) []BlockLookup {
 		cursor = next % end
 	}
 	vb.compactCursor = cursor
-	return out
+	return out, nil
 }
 
-// compactRead fetches the sealed bytes of each extent, bypassing the read
-// cache, and verifies them on an encrypted volume. A source that is gone or
-// does not verify is skipped and counted.
-func (vb *VB) compactRead(ctx context.Context, extents []BlockLookup, sum *compactSummary) ([]movedBlock, error) {
-	stride := vb.blockStride()
-	var moved []movedBlock
-	var scratch []byte
-	for _, e := range extents {
-		length := uint32(e.NumBlocks) * stride
-		raw, err := vb.readChunk(ctx, vb.VolumeName, e.chunkRef(), e.ObjectOffset, length)
-		if errors.Is(err, os.ErrNotExist) {
-			sum.missing++
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("compact: read chunk %d: %w", e.ObjectID, err)
-		}
-		if len(raw) != int(length) {
-			sum.unverified++
-			continue
-		}
-		if vb.EncryptionEnabled {
-			if n := int(e.NumBlocks) * int(vb.BlockSize); cap(scratch) < n {
-				scratch = make([]byte, n)
-			} else {
-				scratch = scratch[:n]
-			}
-			cb := ConsecutiveBlock{
-				StartBlock: e.StartBlock, NumBlocks: e.NumBlocks,
-				ObjectID: e.ObjectID, ObjectOffset: e.ObjectOffset,
-				SeqNums: e.sliceSeqNums(0, int(e.NumBlocks)),
-			}
-			if err := vb.openChunkRun(raw, cb, vb.VolumeUUID, vb.volumeNameHash, scratch); err != nil {
-				sum.unverified++
-				vb.logger().Warn("compact: block did not verify, chunk skipped", "volume", vb.VolumeName, "chunk", e.ObjectID, "err", err)
-				continue
-			}
-		}
-		for i := range int(e.NumBlocks) {
-			moved = append(moved, movedBlock{
-				block: e.StartBlock + uint64(i), seq: e.seqNumAt(i),
-				src: e.chunkRef(), srcOff: e.offsetAt(i, stride),
-				sealed: raw[i*int(stride) : (i+1)*int(stride)],
-			})
-		}
-	}
-	return moved, nil
-}
-
-// compactWrite packs the moved blocks into new chunks, paced by the rate,
-// and installs each block only if the map still names its source.
-func (vb *VB) compactWrite(ctx context.Context, creator chunkCreator, moved []movedBlock, sum *compactSummary) error {
+// compactMove reads the first limit blocks of extents, paced by the rate
+// and bypassing the read cache, and writes them one chunk at a time. A
+// source that is gone or does not verify is skipped whole and counted.
+func (vb *VB) compactMove(ctx context.Context, creator chunkCreator, extents []BlockLookup, limit int, sum *compactSummary) error {
 	stride := vb.blockStride()
 	perChunk := safecast.Uint64ToInt(vb.chunkBlocks())
-	headers := vb.ChunkHeader()
 	rate := vb.CompactMaxBytesPerSec
 	if rate <= 0 {
 		rate = DefaultCompactMaxBytesPerSec
 	}
-	for start := 0; start < len(moved); start += perChunk {
-		batch := moved[start:min(start+perChunk, len(moved))]
-		body := make([]byte, 0, len(batch)*int(stride))
-		for _, m := range batch {
-			body = append(body, m.sealed...)
+	bad := map[types.ChunkRef]bool{}
+	sources := map[types.ChunkRef]bool{}
+	batch := make([]movedBlock, 0, perChunk)
+	var scratch []byte
+	taken := 0
+	for _, e := range extents {
+		if taken >= limit {
+			break
 		}
-		if err := vb.compactPause(ctx, time.Duration(int64(len(body))*int64(time.Second)/rate)); err != nil {
+		ref := e.chunkRef()
+		if bad[ref] {
+			continue
+		}
+		n := min(int(e.NumBlocks), limit-taken)
+		length := safecast.IntToUint32(n) * stride
+		if err := vb.compactPause(ctx, time.Duration(int64(length)*int64(time.Second)/rate)); err != nil {
 			return err
 		}
-		ref, err := vb.nextChunkRef()
+		raw, err := vb.readChunk(ctx, vb.VolumeName, ref, e.ObjectOffset, length)
+		if errors.Is(err, os.ErrNotExist) {
+			sum.missing++
+			bad[ref] = true
+			continue
+		}
 		if err != nil {
-			return err
+			return fmt.Errorf("compact: read chunk %d: %w", e.ObjectID, err)
 		}
-		if err := creator.CreateChunkCtx(ctx, ref.ID, &headers, &body); err != nil {
-			return fmt.Errorf("compact: write chunk %d: %w", ref.ID, err)
+		if len(raw) != int(length) || !vb.compactVerify(raw, e, n, &scratch) {
+			sum.unverified++
+			bad[ref] = true
+			vb.logger().Warn("compact: block did not verify, chunk skipped", "volume", vb.VolumeName, "chunk", e.ObjectID)
+			batch = slices.DeleteFunc(batch, func(m movedBlock) bool { return m.src == ref })
+			continue
 		}
-		sum.chunks++
-		sum.bytes += int64(len(body))
-		if vb.beforeCompactInstall != nil {
-			vb.beforeCompactInstall()
+		taken += n
+		for i := range n {
+			batch = append(batch, movedBlock{
+				block: e.StartBlock + uint64(i), seq: e.seqNumAt(i),
+				src: ref, srcOff: e.offsetAt(i, stride),
+				sealed: raw[i*int(stride) : (i+1)*int(stride)],
+			})
+			if len(batch) == perChunk {
+				if err := vb.compactWriteChunk(ctx, creator, batch, sources, sum); err != nil {
+					return err
+				}
+				batch = batch[:0]
+			}
 		}
-		vb.compactInstall(ref, safecast.IntToUint32(len(headers)), batch, sum)
 	}
+	err := vb.compactWriteChunk(ctx, creator, batch, sources, sum)
+	sum.sources = len(sources)
+	return err
+}
+
+// compactVerify opens the first n sealed blocks of e on an encrypted volume.
+func (vb *VB) compactVerify(raw []byte, e BlockLookup, n int, scratch *[]byte) bool {
+	if !vb.EncryptionEnabled {
+		return true
+	}
+	size := n * int(vb.BlockSize)
+	if cap(*scratch) < size {
+		*scratch = make([]byte, size)
+	}
+	cb := ConsecutiveBlock{
+		StartBlock: e.StartBlock, NumBlocks: safecast.IntToUint16(n),
+		ObjectID: e.ObjectID, ObjectOffset: e.ObjectOffset,
+		SeqNums: e.sliceSeqNums(0, n),
+	}
+	return vb.openChunkRun(raw, cb, vb.VolumeUUID, vb.volumeNameHash, (*scratch)[:size]) == nil
+}
+
+// compactWriteChunk writes batch as one create-only chunk and installs it,
+// unless a newer holder claimed the volume while the chunk was written.
+func (vb *VB) compactWriteChunk(ctx context.Context, creator chunkCreator, batch []movedBlock, sources map[types.ChunkRef]bool, sum *compactSummary) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	headers := vb.ChunkHeader()
+	body := make([]byte, 0, len(batch)*int(vb.blockStride()))
+	for _, m := range batch {
+		body = append(body, m.sealed...)
+	}
+	ref, err := vb.nextChunkRef()
+	if err != nil {
+		return err
+	}
+	if err := creator.CreateChunkCtx(ctx, ref.ID, &headers, &body); err != nil {
+		return fmt.Errorf("compact: write chunk %d: %w", ref.ID, err)
+	}
+	sum.chunks++
+	sum.bytes += int64(len(body))
+	if vb.beforeCompactInstall != nil {
+		vb.beforeCompactInstall()
+	}
+	// A move installed after another engine claimed the volume would be
+	// published under this engine's old epoch, so check again here.
+	if newer, err := vb.higherEpochHeadExists(ctx); err != nil || newer {
+		return fmt.Errorf("compact: install of chunk %d stopped, newer holder %v: %w", ref.ID, newer, errors.Join(err, ErrMapFenced))
+	}
+	for _, m := range batch {
+		sources[m.src] = true
+	}
+	vb.compactInstall(ref, safecast.IntToUint32(len(headers)), batch, sum)
 	return nil
 }
 
@@ -312,6 +346,7 @@ func (vb *VB) compactInstall(ref types.ChunkRef, headerLen uint32, batch []moved
 		vb.BlocksToObject.dirty.Store(true)
 	}
 	sum.blocks += installed
+	vb.compactMoved.Add(uint64(installed))
 }
 
 // compactPause waits d, or until ctx ends.
