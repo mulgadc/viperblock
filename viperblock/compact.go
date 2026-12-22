@@ -112,16 +112,42 @@ func (vb *VB) compactPass(ctx context.Context) (sum compactSummary) {
 		return sum
 	}
 	// A last chunk under a quarter full would be sparse at once, so those
-	// blocks wait for a later pass.
+	// blocks wait for a later pass, unless writing it empties two sources.
 	total := 0
 	for _, e := range extents {
 		total += int(e.NumBlocks)
 	}
-	if rest := total % perChunk; rest < perChunk/compactLiveDivisor {
+	if rest := total % perChunk; rest < perChunk/compactLiveDivisor && vb.compactTailEmpties(extents, total-rest) < 2 {
 		total -= rest
 	}
 	sum.err = vb.compactMove(ctx, creator, extents, total, &sum)
 	return sum
+}
+
+// compactTailEmpties counts the sources with a block at or after index cut
+// of extents whose live blocks are all in extents: those a move of the
+// whole set leaves empty.
+func (vb *VB) compactTailEmpties(extents []BlockLookup, cut int) int {
+	selected := map[types.ChunkRef]uint64{}
+	tail := map[types.ChunkRef]bool{}
+	at := 0
+	for _, e := range extents {
+		ref := e.chunkRef()
+		selected[ref] += uint64(e.NumBlocks)
+		if at+int(e.NumBlocks) > cut {
+			tail[ref] = true
+		}
+		at += int(e.NumBlocks)
+	}
+	emptied := 0
+	vb.BlocksToObject.mu.RLock()
+	for ref := range tail {
+		if selected[ref] == vb.gcRefcount[ref] {
+			emptied++
+		}
+	}
+	vb.BlocksToObject.mu.RUnlock()
+	return emptied
 }
 
 // compactSelect walks the map from the cursor and returns the extents of

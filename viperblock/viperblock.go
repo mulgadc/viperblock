@@ -5201,7 +5201,13 @@ func (vb *VB) reconcileChunksOnce(ctx context.Context) {
 	}
 
 	vb.BlocksToObject.mu.Lock()
-	for _, key := range keys {
+	for i, key := range keys {
+		// A stopped GC leaves the reconcile to the next sweep;
+		// the zero entries already added are kept.
+		if i%4096 == 0 && ctx.Err() != nil {
+			vb.BlocksToObject.mu.Unlock()
+			return
+		}
 		ref, ok := parseChunkRef(key)
 		if !ok || (ref.Epoch != 0 && ref.Epoch >= vb.LeaseEpoch) {
 			continue
@@ -5287,7 +5293,7 @@ func (vb *VB) sweepChunks(ctx context.Context) (deletable bool) {
 		}
 	}
 	if vb.IsMapDelta() {
-		candidates = vb.mapChunkCandidatesLocked(candidates)
+		candidates = vb.mapChunkCandidatesLocked(ctx, candidates)
 	}
 	vb.BlocksToObject.mu.Unlock()
 	if ctx.Err() != nil {

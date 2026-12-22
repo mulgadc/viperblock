@@ -1398,14 +1398,19 @@ func (vb *VB) requeueMapDeletes(keys []string) {
 // mapChunkCandidatesLocked filters chunk GC candidates for a format-2 volume
 // to those first seen at zero references at least the deferral ago.
 // Caller holds BlocksToObject.mu.
-func (vb *VB) mapChunkCandidatesLocked(candidates []types.ChunkRef) []types.ChunkRef {
+func (vb *VB) mapChunkCandidatesLocked(ctx context.Context, candidates []types.ChunkRef) []types.ChunkRef {
 	if vb.mapChain.chunkSeen == nil {
 		vb.mapChain.chunkSeen = make(map[types.ChunkRef]time.Time)
 	}
 	now := vb.mapNow()
 	live := make(map[types.ChunkRef]bool, len(candidates))
 	out := candidates[:0]
-	for _, id := range candidates {
+	for i, id := range candidates {
+		// A stopped GC returns no candidates and keeps every first-seen
+		// time, so the next sweep's deferral is unchanged.
+		if i%4096 == 0 && ctx.Err() != nil {
+			return nil
+		}
 		live[id] = true
 		seen, ok := vb.mapChain.chunkSeen[id]
 		if !ok {

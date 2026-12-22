@@ -533,3 +533,78 @@ func TestSweepDeletesNothingOnceStopped(t *testing.T) {
 	require.False(t, r.vb.sweepChunks(ctx))
 	assert.Len(t, emptiedChunks(r.vb), before, "a stopped sweep deleted chunks")
 }
+
+// mappedChunk returns the chunk the map names for block b.
+func mappedChunk(t *testing.T, vb *VB, b uint64) types.ChunkRef {
+	t.Helper()
+	vb.BlocksToObject.mu.RLock()
+	defer vb.BlocksToObject.mu.RUnlock()
+	var ref types.ChunkRef
+	found := false
+	vb.BlocksToObject.lookup.scan(func(e BlockLookup) bool {
+		if b >= e.StartBlock && b < e.end() {
+			ref, found = e.chunkRef(), true
+			return false
+		}
+		return true
+	})
+	require.True(t, found, "block %d unmapped", b)
+	return ref
+}
+
+// TestCompactionEmptiesTwoNearlyEmptySources: two chunks left with one live
+// block each are merged into one small chunk, and that chunk alone is not
+// moved again.
+func TestCompactionEmptiesTwoNearlyEmptySources(t *testing.T) {
+	r := newCompactRig(t, nil)
+	a, b := mappedChunk(t, r.vb, 0), mappedChunk(t, r.vb, 1024)
+	require.NotEqual(t, a, b)
+	r.write(1, 1023)
+	r.write(1025, 1023)
+	r.drain()
+	before := referencedChunks(r.vb)
+
+	r.pass()
+	assert.NotEqual(t, a, mappedChunk(t, r.vb, 0))
+	assert.Equal(t, mappedChunk(t, r.vb, 0), mappedChunk(t, r.vb, 1024))
+	assert.Equal(t, before-1, referencedChunks(r.vb))
+
+	minted := r.vb.ObjectNum.Load()
+	r.pass()
+	assert.Equal(t, minted, r.vb.ObjectNum.Load(), "a lone small chunk was moved again")
+	r.check(r.vb)
+}
+
+// TestReconcileStopsWhenCancelled: a stopped GC leaves the chunk-prefix
+// reconcile pending, and the next sweep completes it.
+func TestReconcileStopsWhenCancelled(t *testing.T) {
+	r := newCompactRig(t, nil)
+	r.vb.gcReconciled.Store(false)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r.vb.reconcileChunksOnce(ctx)
+	assert.False(t, r.vb.gcReconciled.Load())
+	r.vb.reconcileChunksOnce(context.Background())
+	assert.True(t, r.vb.gcReconciled.Load())
+}
+
+// TestCandidateFilterStopsWhenCancelled: a stopped GC gets no delete
+// candidates and keeps each chunk's first-seen time.
+func TestCandidateFilterStopsWhenCancelled(t *testing.T) {
+	r := newCompactRig(t, nil)
+	ref := types.ChunkRef{ID: 1}
+	seen := r.vb.mapNow().Add(-24 * time.Hour)
+	r.vb.mapChain.chunkSeen = map[types.ChunkRef]time.Time{ref: seen, {ID: 2}: seen}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r.vb.BlocksToObject.mu.Lock()
+	got := r.vb.mapChunkCandidatesLocked(ctx, []types.ChunkRef{ref})
+	r.vb.BlocksToObject.mu.Unlock()
+	assert.Empty(t, got)
+	assert.Len(t, r.vb.mapChain.chunkSeen, 2)
+
+	r.vb.BlocksToObject.mu.Lock()
+	got = r.vb.mapChunkCandidatesLocked(context.Background(), []types.ChunkRef{ref})
+	r.vb.BlocksToObject.mu.Unlock()
+	assert.Equal(t, []types.ChunkRef{ref}, got)
+}
