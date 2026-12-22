@@ -394,6 +394,13 @@ func (p *ViperBlockPlugin) AfterFork() error {
 	return nil
 }
 
+// gcAllowed reports whether GC may run on the export: only a customer
+// volume opened for write. An AMI or snapshot is never written again, so
+// it has nothing to reclaim.
+func gcAllowed(volume string, readonly bool) bool {
+	return !readonly && strings.HasPrefix(volume, "vol-")
+}
+
 func (p *ViperBlockPlugin) Open(readonly bool) (nbdkit.ConnectionInterface, error) {
 	return p.open(readonly, func(cfg *viperblock.VB, backend s3.S3Config) (*viperblock.VB, error) {
 		return viperblock.New(cfg, "s3", backend)
@@ -475,7 +482,7 @@ func (p *ViperBlockPlugin) open(readonly bool,
 		EncryptionEnabled: loadedMasterKey != nil,
 		// Set here, not post-construction like UseShardedWAL below: New
 		// copies GCEnabled once at construction time.
-		GCEnabled:         gc_enabled,
+		GCEnabled:         gc_enabled && gcAllowed(volume, readonly),
 		GCSnapshotReclaim: gc_snapshot_reclaim,
 	}
 

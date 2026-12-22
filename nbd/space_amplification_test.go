@@ -105,3 +105,19 @@ func assertEventually(cond func() bool, timeout time.Duration) bool {
 		<-time.After(50 * time.Millisecond)
 	}
 }
+
+func TestGCAllowedOnlyOnAVolumeOpenedForWrite(t *testing.T) {
+	for _, c := range []struct {
+		volume   string
+		readonly bool
+		want     bool
+	}{
+		{"vol-422c01799d082bc8a", false, true},
+		{"vol-422c01799d082bc8a-efi", false, true},
+		{"vol-422c01799d082bc8a", true, false},
+		{"ami-496ba7a4432bfab71", false, false},
+		{"snap-0a1b2c3d4e5f60718", false, false},
+	} {
+		require.Equal(t, c.want, gcAllowed(c.volume, c.readonly), "%s readonly=%v", c.volume, c.readonly)
+	}
+}
