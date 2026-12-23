@@ -56,8 +56,9 @@ const DefaultChunkUploadInterval time.Duration = 30 * time.Second
 const DefaultGCInterval time.Duration = 5 * time.Minute
 
 // DefaultGCDeletesPerSweep caps the deletes of one sweep, so a backlog is
-// spread over sweeps. A busy prod volume deletes about 35 a sweep.
-const DefaultGCDeletesPerSweep = 500
+// spread over sweeps. It must stay above what compaction empties between
+// sweeps: at 500, a busy MongoDB volume grew a backlog of 77,000 chunks.
+const DefaultGCDeletesPerSweep = 10000
 
 // DefaultCacheBlocks is the plaintext block cache size, in blocks, that a
 // caller gets if it asks for a cache without sizing one. 32768 x 4 KiB =
