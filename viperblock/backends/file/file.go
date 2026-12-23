@@ -261,20 +261,38 @@ func (backend *Backend) WriteChunkCtx(ctx context.Context, ref types.ChunkRef, h
 	return err
 }
 
-func (backend *Backend) writeAtPath(filename string, headers, data *[]byte) error {
-	var h, d []byte
+// CreateChunkCtx writes a numeric chunk only if no file has its name. It
+// returns types.ErrObjectExists when one does.
+func (backend *Backend) CreateChunkCtx(_ context.Context, objectID uint64, headers, data *[]byte) error {
+	filename := filepath.Join(backend.config.BaseDir, types.GetFilePath(types.FileTypeChunk, objectID, backend.config.VolumeName))
+	h, d := derefWrite(headers, data)
+	return backend.writeFileDurableMode(filename, h, d, true)
+}
+
+func derefWrite(headers, data *[]byte) (h, d []byte) {
 	if headers != nil {
 		h = *headers
 	}
 	if data != nil {
 		d = *data
 	}
+	return h, d
+}
+
+func (backend *Backend) writeAtPath(filename string, headers, data *[]byte) error {
+	h, d := derefWrite(headers, data)
 	return backend.writeFileDurable(filename, h, d)
 }
 
 // writeFileDurable writes headers then data to filename and makes the result
 // durable before returning.
-func (backend *Backend) writeFileDurable(filename string, headers, data []byte) (err error) {
+func (backend *Backend) writeFileDurable(filename string, headers, data []byte) error {
+	return backend.writeFileDurableMode(filename, headers, data, false)
+}
+
+// writeFileDurableMode is writeFileDurable; createOnly links the staged file
+// into place, which fails if the name exists, instead of renaming over it.
+func (backend *Backend) writeFileDurableMode(filename string, headers, data []byte, createOnly bool) (err error) {
 	// Write to a temporary neighbour, fsync it, then rename into place and
 	// fsync the directory. Truncating the destination with os.Create and
 	// closing without a sync returned success while the bytes were still only
@@ -320,9 +338,23 @@ func (backend *Backend) writeFileDurable(filename string, headers, data []byte) 
 		return err
 	}
 
-	if err = os.Rename(tmpName, filename); err != nil {
+	if createOnly {
+		err = os.Link(tmpName, filename)
+		if errors.Is(err, os.ErrExist) {
+			err = fmt.Errorf("%w: %s", types.ErrObjectExists, filename)
+			return err
+		}
+		if err == nil {
+			if rmErr := os.Remove(tmpName); rmErr != nil {
+				backend.log.Warn("Failed to remove staged chunk file", "file", tmpName, "error", rmErr)
+			}
+		}
+	} else {
+		err = os.Rename(tmpName, filename)
+	}
+	if err != nil {
 		err = classifyWriteErr(err)
-		backend.log.Error("Failed to rename chunk file into place", "error", err)
+		backend.log.Error("Failed to move chunk file into place", "error", err)
 		return err
 	}
 
@@ -568,9 +600,17 @@ func (backend *Backend) ListPrefixesCtx(_ context.Context, prefix string) (names
 // under prefix, walked recursively. Missing directories are not an error,
 // matching ListPrefixes.
 func (backend *Backend) ListObjects(prefix string) (keys []string, err error) {
+	return backend.ListObjectsCtx(context.Background(), prefix)
+}
+
+// ListObjectsCtx walks prefix and stops with ctx's error when ctx ends.
+func (backend *Backend) ListObjectsCtx(ctx context.Context, prefix string) (keys []string, err error) {
 	root := filepath.Join(backend.config.BaseDir, prefix)
 
 	walkErr := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			if os.IsNotExist(walkErr) {
 				return nil
@@ -598,10 +638,6 @@ func (backend *Backend) ListObjects(prefix string) (keys []string, err error) {
 	}
 
 	return keys, nil
-}
-
-func (backend *Backend) ListObjectsCtx(_ context.Context, prefix string) (keys []string, err error) {
-	return backend.ListObjects(prefix)
 }
 
 func (backend *Backend) GetHost() string {

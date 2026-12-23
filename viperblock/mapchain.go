@@ -574,6 +574,7 @@ func (vb *VB) InitMapDeltaCtx(ctx context.Context, publish bool) error {
 		vb.BlocksToObject.replaced = true
 		vb.BlocksToObject.mu.Unlock()
 		vb.mapChain.claimed = true
+		vb.markClaimStart()
 		return nil
 	}
 	vb.BlocksToObject.mu.RLock()
@@ -591,6 +592,7 @@ func (vb *VB) InitMapDeltaCtx(ctx context.Context, publish bool) error {
 	vb.mapChain.baseBytes = uint64(base.Size)
 	vb.mapChain.lastBase = vb.mapNow()
 	vb.mapChain.claimed = true
+	vb.markClaimStart()
 	return nil
 }
 
@@ -880,6 +882,7 @@ func (vb *VB) loadMapChainCtx(ctx context.Context) error {
 		vb.mapChain.headN.Store(max(newest[1]+1, vb.ResumeHeadN))
 		vb.mapChain.objN.Store(max(resumeObjN, vb.ResumeObjN))
 		vb.mapChain.claimed = true
+		vb.markClaimStart()
 	}
 	return nil
 }
@@ -895,7 +898,7 @@ func (vb *VB) finishMapLoadLocked() {
 	haveObject := false
 	vb.BlocksToObject.lookup.scan(func(entry BlockLookup) bool {
 		if vb.GCEnabled {
-			vb.gcRefcount[entry.chunkRef()]++
+			vb.gcRefcount[entry.chunkRef()] += uint64(entry.NumBlocks)
 		}
 		if !haveObject || entry.ObjectID > maxObjectID {
 			maxObjectID, haveObject = entry.ObjectID, true
@@ -955,6 +958,7 @@ func (vb *VB) ClaimMapCtx(ctx context.Context) error {
 		}
 	}
 	advanceAtomicTo(&vb.ObjectNum, vb.ObjectNum.Load()+mapClaimObjectGap)
+	vb.markClaimStart()
 	if err := vb.putMapHead(ctx, vb.mapChain.head); err != nil {
 		vb.mapChain.qualified.Store(wasQualified)
 		return fmt.Errorf("map: claim head: %w", err)
@@ -1061,6 +1065,7 @@ func (vb *VB) commitMapDeltaLocked(ctx context.Context) (err error) {
 		return fmt.Errorf("map: write head: %w", err)
 	}
 	committed = true
+	vb.noteCommittedRuns(batch)
 	vb.mapChain.head = next
 	vb.mapChain.deltaBytes += uint64(ref.Size)
 	if snap != nil && !vb.mapChain.closing.Load() && vb.mapChain.baseBusy.CompareAndSwap(false, true) {
@@ -1092,6 +1097,7 @@ func (vb *VB) commitMapBaseLocked(ctx context.Context, runs []BlockLookup) error
 		return fmt.Errorf("map: write head: %w", err)
 	}
 	committed = true
+	vb.noteCommittedRuns(runs)
 	prev := vb.mapChain.head
 	vb.mapChain.head = next
 	vb.mapChain.pending = nil
@@ -1392,14 +1398,19 @@ func (vb *VB) requeueMapDeletes(keys []string) {
 // mapChunkCandidatesLocked filters chunk GC candidates for a format-2 volume
 // to those first seen at zero references at least the deferral ago.
 // Caller holds BlocksToObject.mu.
-func (vb *VB) mapChunkCandidatesLocked(candidates []types.ChunkRef) []types.ChunkRef {
+func (vb *VB) mapChunkCandidatesLocked(ctx context.Context, candidates []types.ChunkRef) []types.ChunkRef {
 	if vb.mapChain.chunkSeen == nil {
 		vb.mapChain.chunkSeen = make(map[types.ChunkRef]time.Time)
 	}
 	now := vb.mapNow()
 	live := make(map[types.ChunkRef]bool, len(candidates))
 	out := candidates[:0]
-	for _, id := range candidates {
+	for i, id := range candidates {
+		// A stopped GC returns no candidates and keeps every first-seen
+		// time, so the next sweep's deferral is unchanged.
+		if i%4096 == 0 && ctx.Err() != nil {
+			return nil
+		}
 		live[id] = true
 		seen, ok := vb.mapChain.chunkSeen[id]
 		if !ok {
@@ -1410,7 +1421,11 @@ func (vb *VB) mapChunkCandidatesLocked(candidates []types.ChunkRef) []types.Chun
 			out = append(out, id)
 		}
 	}
+	pruned := 0
 	for id := range vb.mapChain.chunkSeen {
+		if pruned++; pruned%4096 == 0 && ctx.Err() != nil {
+			return nil
+		}
 		if !live[id] {
 			delete(vb.mapChain.chunkSeen, id)
 		}

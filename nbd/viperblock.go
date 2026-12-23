@@ -174,6 +174,10 @@ var gc_enabled = true
 // snapshot of the volume turns GC off; on, GC keeps only snapshot chunks.
 var gc_snapshot_reclaim = false
 
+// compact_max_bytes_per_sec mirrors viperblock.VB.CompactMaxBytesPerSec:
+// the rate at which GC moves live blocks out of sparse chunks.
+var compact_max_bytes_per_sec int64 = viperblock.DefaultCompactMaxBytesPerSec
+
 // gcSnapshotReclaimAtStart is the setting before any Config call runs.
 var gcSnapshotReclaimAtStart = gc_snapshot_reclaim
 
@@ -303,6 +307,16 @@ func (p *ViperBlockPlugin) Config(key string, value string) error {
 		var err error
 		gc_snapshot_reclaim, err = strconv.ParseBool(value)
 		return err
+	} else if key == "compact_max_bytes_per_sec" {
+		n, err := strconv.ParseInt(value, 0, 64)
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return nbdkit.PluginError{Errmsg: "compact_max_bytes_per_sec must be positive"}
+		}
+		compact_max_bytes_per_sec = n
+		return nil
 	} else if key == "encryption_key_file" {
 		encryption_key_file = value
 		return nil
@@ -394,6 +408,13 @@ func (p *ViperBlockPlugin) AfterFork() error {
 	return nil
 }
 
+// gcAllowed reports whether GC may run on the export: only a customer
+// volume opened for write. An AMI or snapshot is never written again, so
+// it has nothing to reclaim.
+func gcAllowed(volume string, readonly bool) bool {
+	return !readonly && strings.HasPrefix(volume, "vol-")
+}
+
 func (p *ViperBlockPlugin) Open(readonly bool) (nbdkit.ConnectionInterface, error) {
 	return p.open(readonly, func(cfg *viperblock.VB, backend s3.S3Config) (*viperblock.VB, error) {
 		return viperblock.New(cfg, "s3", backend)
@@ -475,8 +496,9 @@ func (p *ViperBlockPlugin) open(readonly bool,
 		EncryptionEnabled: loadedMasterKey != nil,
 		// Set here, not post-construction like UseShardedWAL below: New
 		// copies GCEnabled once at construction time.
-		GCEnabled:         gc_enabled,
+		GCEnabled:         gc_enabled && gcAllowed(volume, readonly),
 		GCSnapshotReclaim: gc_snapshot_reclaim,
+		CompactMaxBytesPerSec: compact_max_bytes_per_sec,
 	}
 
 	// Credentials on cfg are deliberately not logged.
@@ -840,6 +862,9 @@ func (c *ViperBlockConnection) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
 	defer cancel()
 
+	// Stop GC first: its pass is cancelled at its next request, so the
+	// drain below never waits behind reclaim work.
+	c.vb.StopChunkGC()
 	// Stop background map reservations before draining.
 	c.vb.StopMapBackground()
 	// DrainToBackend before Close so the live checkpoint is current. Close
@@ -900,6 +925,7 @@ func (p *ViperBlockPlugin) Unload() {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownDrainTimeout)
 	defer cancel()
 
+	activeVB.StopChunkGC()
 	// Stop background map reservations before draining.
 	activeVB.StopMapBackground()
 	if err := activeVB.DrainToBackendCtx(ctx); err != nil {

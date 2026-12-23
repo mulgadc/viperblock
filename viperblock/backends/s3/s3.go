@@ -556,7 +556,17 @@ func (backend *Backend) WriteChunkCtx(ctx context.Context, ref types.ChunkRef, h
 	return backend.writeAtKey(ctx, types.FileTypeChunk, ref.Key(backend.config.VolumeName), headers, data)
 }
 
-func (backend *Backend) writeAtKey(ctx context.Context, fileType types.FileType, filename string, headers, data *[]byte) (err error) {
+// CreateChunkCtx writes a numeric chunk only if no object has its key
+// (If-None-Match: *). It returns types.ErrObjectExists when one does.
+func (backend *Backend) CreateChunkCtx(ctx context.Context, objectID uint64, headers, data *[]byte) error {
+	return backend.writeAtKeyCond(ctx, types.FileTypeChunk, types.GetFilePath(types.FileTypeChunk, objectID, backend.config.VolumeName), headers, data, true)
+}
+
+func (backend *Backend) writeAtKey(ctx context.Context, fileType types.FileType, filename string, headers, data *[]byte) error {
+	return backend.writeAtKeyCond(ctx, fileType, filename, headers, data, false)
+}
+
+func (backend *Backend) writeAtKeyCond(ctx context.Context, fileType types.FileType, filename string, headers, data *[]byte, createOnly bool) (err error) {
 	start := time.Now()
 	bodyLen := 0
 	defer func() {
@@ -589,9 +599,12 @@ func (backend *Backend) writeAtKey(ctx context.Context, fileType types.FileType,
 	}
 	bodyLen = len(body)
 
-	_, err = backend.putObject(ctx, fileType, filename, body)
+	_, err = backend.putObject(ctx, fileType, filename, body, createOnly)
 
 	if err != nil {
+		if apiErr, ok := errors.AsType[smithy.APIError](err); ok && createOnly && apiErr.ErrorCode() == "PreconditionFailed" {
+			return fmt.Errorf("%w: %s", types.ErrObjectExists, filename)
+		}
 		err = classifyWriteErr(err)
 		backend.log.ErrorContext(ctx, "Error writing object", "error", err)
 		return err
@@ -606,11 +619,14 @@ var ebsOptIn = smithyhttp.AddHeaderValue("X-Spinifex-Ebs", "true")
 
 // putObject stores one buffered object. A chunk also carries its CRC64NVME,
 // which costs a fraction of a millisecond here and spares the server an MD5.
-func (backend *Backend) putObject(ctx context.Context, fileType types.FileType, key string, body []byte) (*s3.PutObjectOutput, error) {
+func (backend *Backend) putObject(ctx context.Context, fileType types.FileType, key string, body []byte, createOnly bool) (*s3.PutObjectOutput, error) {
 	in := &s3.PutObjectInput{
 		Bucket: aws.String(backend.config.Bucket),
 		Key:    aws.String(key),
 		Body:   bytes.NewReader(body),
+	}
+	if createOnly {
+		in.IfNoneMatch = aws.String("*")
 	}
 	if fileType != types.FileTypeChunk {
 		return backend.config.s3Client.PutObject(ctx, in)
@@ -686,7 +702,7 @@ func (backend *Backend) WriteToCtx(ctx context.Context, volumeName string, fileT
 		body = *data
 	}
 
-	_, err = backend.putObject(ctx, fileType, filename, body)
+	_, err = backend.putObject(ctx, fileType, filename, body, false)
 	if err != nil {
 		err = classifyWriteErr(err)
 		backend.log.ErrorContext(ctx, "Error writing object", "error", err)
