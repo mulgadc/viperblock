@@ -11,8 +11,8 @@ require (
 	github.com/aws/smithy-go v1.29.0
 	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/minio/crc64nvme v1.1.1
-	github.com/mulgadc/bluebottle v1.28.0
-	github.com/mulgadc/predastore v1.28.0
+	github.com/mulgadc/bluebottle v1.29.0
+	github.com/mulgadc/predastore v1.29.0
 	github.com/stretchr/testify v1.12.1
 	github.com/tidwall/btree v1.8.2
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.73.0

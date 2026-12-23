@@ -85,10 +85,10 @@ github.com/mattn/go-isatty v0.0.24 h1:tGZZoVgT/KiqK1c8ocVLeDS8BSWMRd47J3Lbz7vsRe
 github.com/mattn/go-isatty v0.0.24/go.mod h1:nMCL3Zebbrt45jsMDgnfIwz6ydEQApk5oEI3HqDio6A=
 github.com/minio/crc64nvme v1.1.1 h1:8dwx/Pz49suywbO+auHCBpCtlW1OfpcLN7wYgVR6wAI=
 github.com/minio/crc64nvme v1.1.1/go.mod h1:eVfm2fAzLlxMdUGc0EEBGSMmPwmXD5XiNRpnu9J3bvg=
-github.com/mulgadc/bluebottle v1.28.0 h1:32zbWGh06WzBqhohEhCRPpyltU5za8KWQzTGeB+aYR4=
-github.com/mulgadc/bluebottle v1.28.0/go.mod h1:JQs6tW1wqwCZPVDIIyR6zSMUoo0C5x/QKKBAUy0lbW0=
-github.com/mulgadc/predastore v1.28.0 h1:X775wx7Nz9RbsZkkt8wX6c9dqTYR+/jYzsOY2DtUWWg=
-github.com/mulgadc/predastore v1.28.0/go.mod h1:jfIinFW8RftB+L6DBuUjvHE/AiMsLEcpgNTT3B++vh4=
+github.com/mulgadc/bluebottle v1.29.0 h1:crymDBOAKdalvg9r+On4rjsoi+kWZ2SE126YWoKE/4U=
+github.com/mulgadc/bluebottle v1.29.0/go.mod h1:JQs6tW1wqwCZPVDIIyR6zSMUoo0C5x/QKKBAUy0lbW0=
+github.com/mulgadc/predastore v1.29.0 h1:XPwe3aPDX37ucDoUTh7GuIRXZtPsU2BGXKV4zxQJ9N8=
+github.com/mulgadc/predastore v1.29.0/go.mod h1:gbsjW9mrvNmCvPbEeFk+S/VRBxZzItkUo6psSJMK53I=
 github.com/nats-io/nats.go v1.56.0 h1:z1p2yNGsIEoz1j6QhRMmZi4WEiaPBXBeg6qMIM27wzY=
 github.com/nats-io/nats.go v1.56.0/go.mod h1:y+DZoD1oBOYfZTU681eTUiUjI0vbqYGixNVFHcjHJ0k=
 github.com/nats-io/nkeys v0.4.17 h1:JAJrlDhOyQqOt0a1eg4cbIZ1Kc7+vmkCigAltpwQpVA=
